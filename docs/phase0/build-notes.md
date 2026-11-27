@@ -23,6 +23,10 @@ APP_PATH: not built yet
 
 Step 1 (full Xcode) is not done. Steps 7 to 9 (install, build, run) have not been started.
 
+- build.sh deletes `out` on every run, so there is no resume: `rm -rf "$_src_dir/out" || true` at build.sh:54 (README.md:156-159 says to remove `build/src` after a failure).
+- `go` is required and the README never names it: `retrieve_and_unpack_resource.py:415-417` raises "The Go executable is required but was not found in PATH". Not installed on this machine.
+- `MACOS_AD_HOC_SIGNING=1` is needed without a Developer ID (README.md:133; sign_and_package_app.sh:3 and :32). This is my reading of the scripts, not run: the plain `./build.sh` should fail at the final signing step.
+
 ## (a) Dependency install commands
 
 README.md has no single command. Section "Setting up the build environment" has these steps, quoted verbatim (README.md:75-82). The README numbers two of them "8".
@@ -159,11 +163,32 @@ So the macOS build enables proprietary codecs with Chrome branding for ffmpeg. T
 - `go` must be on PATH: `retrieve_and_unpack_resource.py:415-417` raises "The Go executable is required but was not found in PATH". The README never names it. `scripts/check-prereqs.sh` checks it as an extra.
 - `build.sh:95` calls `/opt/homebrew/bin/esbuild` by absolute path. An esbuild elsewhere on PATH is not used.
 - `build.sh:8` and `sign_and_package_app.sh:5` call `greadlink` (from `coreutils`) before anything else.
-- Python: README.md:75 says Python 3.13 or earlier is required for depot_tools. build.sh and `retrieve_and_unpack_resource.py` call plain `python3` (build.sh:66-67, shebang `#!/usr/bin/env python3`). This machine's `python3` is 3.14.7, so the default `python3` is newer than the README allows unless PATH is changed so `python3` resolves to 3.13. `scripts/check-prereqs.sh` only enforces "3.9 or newer", as specified, so it does not catch this.
+- Python: see the section "Python version" below.
 - Hosts: the clone path pulls from googlesource.com and Google storage, not only GitHub.
 
 ## What `scripts/check-prereqs.sh` checks, and what it does not
 
-Checks: `xcodebuild -version`; at least 100 GB free on the repo volume; `python3` 3.9 or newer; the Python modules `socks` (PySocks) and `httplib2`; and these binaries: `brew`, `python3.13`, `ninja`, `greadlink`, `node`, `npm`, `tsc`, `/opt/homebrew/bin/esbuild`, `go`.
+Checks: `xcodebuild -version`; at least 100 GB free on the repo volume; `python3` from PATH is between 3.9 and 3.13 (see "Python version"); PySocks and httplib2 import under that same `python3`; and these binaries: `brew`, `ninja`, `greadlink`, `node`, `npm`, `tsc`, `/opt/homebrew/bin/esbuild`, `go`. `python3.13` is no longer tested as a binary, because the build never calls it by name.
 
-Not checked (no binary to test): `readline`, the Metal toolchain, `brew unlink binutils`, the upper Python bound, Perl, and that the Xcode app has been opened and its licence accepted.
+Not checked (no binary to test): `readline`, the Metal toolchain, `brew unlink binutils`, Perl, and that the Xcode app has been opened and its licence accepted.
+
+## Python version
+
+Which interpreter the build calls: plain `python3` from PATH. It is not pinned to `python3.13` anywhere in the files I read.
+
+```
+build.sh:66:  python3 "$_main_repo/utils/prune_binaries.py" "$_src_dir" "$_main_repo/pruning.list"
+build.sh:67:  python3 "$_main_repo/utils/patches.py" apply "$_src_dir" "$_main_repo/patches" "$_root_dir/patches"
+build.sh:69:  python3 "$_main_repo/utils/domain_substitution.py" apply -r ... -f ... "$_src_dir"
+retrieve_and_unpack_resource.py:1:   #!/usr/bin/env python3
+retrieve_and_unpack_resource.py:199: _run(sys.executable, utils / "clone.py", "-p", pgo_profile, "-o", SRC_DIR)
+ungoogled-chromium/utils/clone.py:1: #!/usr/bin/env python3
+ungoogled-chromium/utils/clone.py:176,183,192,...: run([sys.executable, ...])   (PGO, DAWN_VERSION, LASTCHANGE, gn gen.py)
+sign_and_package_app.sh:149-150: python3 -c '...'   (notarization only; skipped when ad-hoc signing)
+```
+
+build.sh calls the retrieve script directly (build.sh:58, 60, 90), so the shebang picks `python3` from PATH; that process's `sys.executable` is then used for `clone.py` and the helper scripts clone.py starts. The prune, patch and domain-substitution utilities have the same shebang. The depot_tools `gclient` wrapper that clone.py runs (clone.py:167) is not in these files, so which interpreter it picks is not stated; clone.py sets `VPYTHON_BYPASS` (clone.py:66) so it uses the system Python.
+
+What the README says, verbatim (README.md:75): "Install Python 3 via Homebrew: `brew install python@3.13` (Python 3.13 or earlier required for the depot_tools)". The files state no lower bound; 3.9 is my floor, not from the files. Allowed range used by the check: 3.9 to 3.13.
+
+This machine: `python3` is `/opt/homebrew/bin/python3` = 3.14.7, so it is out of range. `python3.13` (3.13.15) is also installed, and `/opt/homebrew/opt/python@3.13/libexec/bin/python3` resolves to it. Putting that directory first on PATH is a way to make plain `python3` resolve to 3.13 (I ran only `python3 -V` there; I installed nothing). pip3 on that PATH is 3.13's pip, which is the one README step 2 needs. The check script reports PySocks/httplib2 only once `python3` is in range, so the module test and the version test always use the same interpreter.

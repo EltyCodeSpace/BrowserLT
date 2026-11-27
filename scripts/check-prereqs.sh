@@ -35,15 +35,22 @@ case "$avail_kb" in
     ;;
 esac
 
-# Python 3.9 or newer, plus the two pip packages from README step 2.
+# Python: the build calls plain `python3` from PATH (build.sh:66-69, shebang of
+# retrieve_and_unpack_resource.py:1 and of the ungoogled-chromium utils), never a
+# specific python3.13. README.md:75 says 3.13 or earlier is required for
+# depot_tools; the lower bound 3.9 is ours (the files state none).
+# Both the version and the pip modules (README step 2) are tested on that same
+# `python3`. See docs/phase0/build-notes.md, "Python version".
+PY_HINT="brew install python@3.13 (if absent) and put /opt/homebrew/opt/python@3.13/libexec/bin first on PATH"
 if ! command -v python3 >/dev/null 2>&1; then
-  missing "python3 (3.9 or newer)"
+  missing "Python 3.9-3.13 as python3 (python3 not found; $PY_HINT)"
 else
-  if ! python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' >/dev/null 2>&1; then
-    missing "python3 3.9 or newer (found $(python3 -c 'import platform; print(platform.python_version())' 2>/dev/null))"
-  fi
-  if ! python3 -c 'import socks, httplib2' >/dev/null 2>&1; then
-    missing "python3 modules PySocks and httplib2 (pip3 install PySocks httplib2)"
+  py_found="$(python3 -c 'import platform; print(platform.python_version())' 2>/dev/null)"
+  if ! python3 -c 'import sys; sys.exit(0 if (3, 9) <= sys.version_info[:2] <= (3, 13) else 1)' >/dev/null 2>&1; then
+    missing "Python 3.9-3.13 as python3 (found ${py_found:-unknown} at $(command -v python3); $PY_HINT)"
+  elif ! python3 -c 'import socks, httplib2' >/dev/null 2>&1; then
+    # Only reported once the interpreter itself is right, so pip3 targets it.
+    missing "PySocks and httplib2 for $(command -v python3) (pip3 install PySocks httplib2)"
   fi
 fi
 
@@ -53,7 +60,6 @@ need() { # need <binary> <package that provides it>
   command -v "$1" >/dev/null 2>&1 || missing "$1 (brew install $2)"
 }
 need brew "Homebrew, https://brew.sh"
-need python3.13 "python@3.13"
 need ninja ninja
 need greadlink coreutils
 need node node
