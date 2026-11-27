@@ -1,0 +1,16 @@
+# Chromium checkout and build output are never committed
+/chromium/
+/src/
+/out/
+/build/
+
+# OS and editors
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# Local settings and secrets
+.env
+.env.*
+.claude/settings.local.json
