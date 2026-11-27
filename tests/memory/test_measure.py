@@ -3,7 +3,7 @@
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 import unittest
-from measure import read_sites, sum_rss_kb, format_result
+from measure import read_sites, sum_rss_kb, format_result, measurement_is_valid
 
 PS = """  PID    RSS COMM
   101 204800 /Apps/BrowserLT.app/Contents/MacOS/BrowserLT
@@ -31,6 +31,15 @@ class MeasureTests(unittest.TestCase):
     def test_format_result_rounds_kb_to_whole_mb(self):
         self.assertEqual(format_result(307200, 2), "total_mb=300 processes=2")
         self.assertEqual(format_result(1024 * 10 + 600, 3), "total_mb=11 processes=3")
+
+    def test_measurement_invalid_when_process_exited_early(self):
+        self.assertFalse(measurement_is_valid(exited=True, process_count=5))
+
+    def test_measurement_invalid_when_no_processes_counted(self):
+        self.assertFalse(measurement_is_valid(exited=False, process_count=0))
+
+    def test_measurement_valid_when_running_with_processes(self):
+        self.assertTrue(measurement_is_valid(exited=False, process_count=1))
 
 if __name__ == "__main__":
     unittest.main()

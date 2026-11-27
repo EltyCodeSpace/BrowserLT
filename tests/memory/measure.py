@@ -54,6 +54,11 @@ def format_result(total_kb, count):
     return f"total_mb={(total_kb + 512) // 1024} processes={count}"
 
 
+def measurement_is_valid(exited, process_count):
+    """A data point counts only if the launched browser is still running."""
+    return not exited and process_count > 0
+
+
 def _ps():
     return subprocess.run(["ps", "-axo", "pid=,rss=,comm="],
                           capture_output=True, text=True, check=True).stdout
@@ -99,21 +104,30 @@ def main(argv=None):
         return 2
 
     signal.signal(signal.SIGTERM, _raise_interrupt)  # still clean up on kill
-    profile = tempfile.mkdtemp(prefix="browserlt-mem-")
+    profile = None
     proc = None
     try:
+        profile = tempfile.mkdtemp(prefix="browserlt-mem-")
         proc = subprocess.Popen(
             [str(binary), f"--user-data-dir={profile}", "--no-first-run", *urls],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         time.sleep(args.idle)
-        print(format_result(*sum_rss_kb(_ps(), bundle)))
+        total_kb, count = sum_rss_kb(_ps(), bundle)
+        if not measurement_is_valid(proc.poll() is not None, count):
+            print("error: the browser exited early or no process was found; "
+                  "this is not a valid measurement", file=sys.stderr)
+            return 2
+        print(format_result(total_kb, count))
         return 0
     except KeyboardInterrupt:
         return 130
     finally:
-        if proc is not None:
-            _stop(proc)
-        shutil.rmtree(profile, ignore_errors=True)
+        try:
+            if proc is not None:
+                _stop(proc)
+        finally:
+            if profile is not None:
+                shutil.rmtree(profile, ignore_errors=True)
 
 
 if __name__ == "__main__":
