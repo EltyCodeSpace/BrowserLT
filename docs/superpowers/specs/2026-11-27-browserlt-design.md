@@ -1,7 +1,7 @@
 # BrowserLT design
 
 Date: 2026-11-27
-Status: draft, awaiting approval (revised: approach B chosen)
+Status: approved 2026-11-27 (approach B)
 
 ## 1. Intent
 
