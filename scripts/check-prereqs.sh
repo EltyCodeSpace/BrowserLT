@@ -22,6 +22,14 @@ missing() {
 # Full Xcode: Command Line Tools alone make `xcodebuild -version` fail.
 if ! xcodebuild -version >/dev/null 2>&1; then
   missing "full Xcode (xcodebuild -version fails; Command Line Tools alone are not enough)"
+else
+  # Both of these stopped the first build attempts on the dev Mac.
+  if ! xcodebuild -checkFirstLaunchStatus >/dev/null 2>&1; then
+    missing "Xcode first-launch setup (sudo xcodebuild -runFirstLaunch)"
+  fi
+  if ! xcrun metal --version >/dev/null 2>&1; then
+    missing "Metal toolchain (xcodebuild -downloadComponent MetalToolchain)"
+  fi
 fi
 
 # Free space on the volume that holds the repo (the build lands under third_party/).
@@ -74,7 +82,6 @@ fi
 # (build-notes.md, section "Things the README does not say").
 need go go
 
-# Not checked, no binary to test: readline, the Metal toolchain
-# (xcodebuild -downloadComponent MetalToolchain), and `brew unlink binutils`.
+# Not checked, no binary to test: readline and `brew unlink binutils`.
 
 exit "$failures"
