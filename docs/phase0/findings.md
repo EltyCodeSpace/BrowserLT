@@ -55,15 +55,19 @@ Builds referred to below:
 
 - v0, 10 minutes idle, fresh profile: 0 requests in the browser's own network
   log and 0 network sockets seen from outside (lsof every 2 s). PASS.
-- v1, 10 minutes idle: PASS, 0 requests and 0 sockets (run 4). v1 starting on
-  `chrome://settings/`, 90 s: PASS (run 5). v2: 120 s PASS.
+- v1, 10 minutes idle: PASS, 0 requests and 0 sockets (run 4). v2: 120 s
+  PASS. (Run 5 was recorded as starting on the settings page; it did not:
+  the browser ignores `chrome://settings/` on the command line.)
 - A review found that these runs counted URL requests only, not DNS lookups
   or bare connections, and that a browser crashing mid-run could still pass.
   With the fixed script, 10 minutes idle on v2 with renamed strings: PASS,
   no requests, DNS lookups, connections or sockets (run 6).
 - The positive control (start page https://example.com) fails as it should.
-- Not covered yet: opening and closing settings from the menu, and a packet
-  capture (needs sudo). The design's gate asks for both.
+- With a settings page (`chrome://settings/resetProfileSettings`, the only
+  settings address the browser accepts from outside) opened halfway, 10
+  minutes: PASS, and the session file shows the page opened (run 7).
+- Not covered yet: opening other settings pages and closing settings, and a
+  packet capture (needs sudo). The design's gate asks for both.
 
 ## 4. Memory (Task 5)
 
