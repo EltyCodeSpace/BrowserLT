@@ -9,7 +9,12 @@ fresh profile, then drives the browser with chromedriver and loads a local
 page with one image from example.org and one from example.com (both mapped to
 this machine, so nothing leaves it).
 
-Usage: proof_macos.py <app bundle> <chromedriver> <ruleset_converter> [mode]
+Usage: proof_macos.py [--profile=<dir>] <app bundle> <chromedriver> <ruleset_converter> [mode]
+
+--profile=<dir>  use this profile, which already holds a block list (for
+               example from scripts/install-blocklist.py) that blocks
+               ||example.org^, instead of building one. Plain mode only. The
+               profile is left in place afterwards.
 
 Modes (default: plain):
   plain        load http://localhost/plain.html; expect [0, 1].
@@ -74,10 +79,17 @@ def call(method, url, body=None, timeout=60):
 
 
 def main(argv):
+    given_profile = None
+    if len(argv) > 1 and argv[1].startswith("--profile="):
+        given_profile = pathlib.Path(argv[1].split("=", 1)[1]).resolve()
+        argv = argv[:1] + argv[2:]
     if len(argv) not in (4, 5) or (len(argv) == 5 and argv[4] not in MODES):
         print(__doc__, file=sys.stderr)
         return 2
     mode = argv[4] if len(argv) == 5 else "plain"
+    if given_profile is not None and (mode != "plain" or not given_profile.is_dir()):
+        print("proof_macos: --profile needs plain mode and an existing directory", file=sys.stderr)
+        return 2
     app, driver, converter = (pathlib.Path(p).resolve() for p in argv[1:4])
     with open(app / "Contents" / "Info.plist", "rb") as f:
         binary = app / "Contents" / "MacOS" / plistlib.load(f)["CFBundleExecutable"]
@@ -86,22 +98,35 @@ def main(argv):
         print(f"proof_macos: {app} is already running; quit it first", file=sys.stderr)
         return 2
     work = pathlib.Path(tempfile.mkdtemp(prefix="browserlt-adblock-"))
-    profile = work / "profile"
+    profile = given_profile or work / "profile"
     driver_proc = None
     server = None
     try:
-        # 1. The ruleset, inside the fresh profile.
+        # 1. The ruleset, inside the fresh profile (unless one was given).
         rules = profile / "Subresource Filter" / "Unindexed Rules" / "9.99.0"
-        rules.mkdir(parents=True)
-        (work / "list.txt").write_text("[Adblock Plus 2.0]\n! BrowserLT proof list\n||example.org^\n")
-        subprocess.run(
-            [str(converter), "--input_format=filter-list", "--output_format=unindexed-ruleset",
-             f"--input_files={work / 'list.txt'}", f"--output_file={rules / 'Filtering Rules'}"],
-            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        (rules / "LICENSE").write_text("")
-        (rules / "manifest.json").write_text(json.dumps({
-            "manifest_version": 2, "name": "Subresource Filter Rules",
-            "version": "9.99.0", "ruleset_format": 1}))
+        if given_profile is None:
+            rules.mkdir(parents=True)
+            (work / "list.txt").write_text(
+                "[Adblock Plus 2.0]\n! BrowserLT proof list\n||example.org^\n")
+            subprocess.run(
+                [str(converter), "--input_format=filter-list", "--output_format=unindexed-ruleset",
+                 f"--input_files={work / 'list.txt'}", f"--output_file={rules / 'Filtering Rules'}"],
+                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            (rules / "LICENSE").write_text("")
+            (rules / "manifest.json").write_text(json.dumps({
+                "manifest_version": 2, "name": "Subresource Filter Rules",
+                "version": "9.99.0", "ruleset_format": 1}))
+
+        # The browser indexes the highest version folder, and names the indexed
+        # copy by the version as it reads it (no leading zeros).
+        unindexed = [p.name for p in rules.parent.iterdir()
+                     if p.is_dir() and p.name.replace(".", "").isdigit()]
+        if not unindexed:
+            print(f"proof_macos: no ruleset in {rules.parent}", file=sys.stderr)
+            return 2
+        want = max(tuple(int(x) for x in v.split(".")) for v in unindexed)
+        want_version = ".".join(map(str, want))
+        indexed_dir = profile / "Subresource Filter" / "Indexed Rules"
 
         # 2. A local web server for the pages, the image and a redirect.
         site = work / "site"
@@ -166,10 +191,10 @@ def main(argv):
         sid = session["sessionId"]
         results = []
         try:
-            # Wait until the browser has indexed the ruleset (at most 60 s).
-            data_dir = profile / "Subresource Filter"
+            # Wait until the browser has indexed this ruleset version (at most
+            # 60 s); a given profile may still hold an older indexed version.
             for _ in range(120):
-                if any(data_dir.rglob("Ruleset Data")):
+                if any(indexed_dir.glob(f"*/{want_version}/Ruleset Data")):
                     break
                 time.sleep(0.5)
             for url, tag, _ in steps:
@@ -211,12 +236,19 @@ def main(argv):
             if result != expected or (expected[0] == 0 and org_requested):
                 ok = False
         print(f"indexed ruleset: {indexed if indexed else 'none'}")
+        try:
+            local_state = json.loads((profile / "Local State").read_text())
+            content_version = local_state["subresource_filter"]["ruleset_version"]["content"]
+        except (OSError, ValueError, KeyError, TypeError):
+            content_version = None
+        print(f"ruleset version in Local State: {content_version} (expected {want_version})")
         print(f"hosts the server saw: {sorted(set(h for h, _ in requests_seen))}")
         print(f"Preferences written by the browser: {prefs_file.exists()}")
         print(f"exit_type in Preferences: {prefs.get('profile', {}).get('exit_type')}")
         print(f"stored subresource_filter (Ads): {json.dumps(stored.get('subresource_filter', {}))}")
         print(f"stored subresource_filter_data (ADS_DATA): {json.dumps(ads_data)}")
-        if not prefs_file.exists() or ads_data or not indexed:
+        if not prefs_file.exists() or ads_data or content_version != want_version or not any(
+                indexed_dir.glob(f"*/{want_version}/Ruleset Data")):
             ok = False
         return 0 if ok else 1
     except Exception as e:  # the test itself failed to run
