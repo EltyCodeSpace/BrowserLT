@@ -9,6 +9,7 @@
 # Stages, each skipped when already done, so an interrupted run resumes:
 #   1. prerequisites
 #   2. apply the BrowserLT patch series (each patch checked against the tree)
+#      and rename Chromium to BrowserLT in the interface strings
 #   3. compile with a fixed job count and a memory guard
 #   4. sign locally (plain ad-hoc) and copy the app to build/
 #
@@ -70,6 +71,10 @@ while IFS= read -r p || [[ -n "$p" ]]; do
   fi
 done < "$ROOT/patches/series"
 
+# Interface strings: rewritten in the tree, not patched (about 700 strings and
+# their translations). Prints changed=0 when the tree is already rebranded.
+python3 "$ROOT/scripts/rebrand_strings.py" "$SRC" || die "renaming the interface strings failed"
+
 # 3. Compile, with a guard that stops ninja before memory runs out.
 # Only this build's ninja is watched and stopped, never another one on the
 # machine: it is matched by its full command line.
@@ -110,6 +115,7 @@ set +e
 rc=$?
 set -e
 kill "$guard_pid" 2>/dev/null || true
+wait "$guard_pid" 2>/dev/null || true
 printf 'NINJA END %s rc=%s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$rc" >> "$LOG"
 (( rc == 0 )) || die "compile stopped with exit code $rc (re-run this script to resume; lower JOBS if the memory guard stopped it)"
 
@@ -121,11 +127,15 @@ xattr -cs "$app"
 codesign --force --deep --sign - "$app" >/dev/null 2>&1 || die "codesign failed"
 codesign --verify --deep --strict "$app" || die "signature does not verify"
 
-dest="$ROOT/build/$product.app"
-if pgrep -f "$dest/Contents/" >/dev/null; then
-  die "$dest is running; quit it and re-run this script (the new build is at $app)"
-fi
-rm -rf "$dest"
-cp -R "$app" "$dest"
+# Two copies: build/<Product>.app for the person using it, and
+# build/<Product>-test.app for the test scripts, so tests never touch a copy
+# that is in use.
+for dest in "$ROOT/build/$product-test.app" "$ROOT/build/$product.app"; do
+  if pgrep -f "$dest/Contents/" >/dev/null; then
+    die "$dest is running; quit it and re-run this script (the new build is at $app)"
+  fi
+  rm -rf "$dest"
+  cp -R "$app" "$dest"
+done
 say "done"
 printf '%s\n' "$dest"

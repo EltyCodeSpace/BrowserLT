@@ -262,3 +262,42 @@ Notes for automated checks: headless `--dump-dom` cannot load `chrome://` pages,
 - Two of the five renamed strings (`IDS_ABOUT`, `IDS_SETTINGS_ABOUT_PROGRAM`) fall back to English in every language. About 700 other messages still say "Chromium".
 - "Reset to default" theme now returns to the blue accent. The "Default" option in Customize still gives the Chromium baseline.
 - Initial preferences are still read from a "Chromium" directory (`initial_prefs.mm:31`).
+
+## Interface strings (2026-11-28)
+
+Patch 0001 now changes only `BRANDING`. All interface strings are renamed by
+`scripts/rebrand_strings.py`, which `scripts/build-macos.sh` runs after the
+patch series. It rewrites `chrome/app/chromium_strings.grd` (with its `.grdp`
+parts), `components/components_chromium_strings.grd` and their `.xtb`
+translations.
+
+Why a script and not a patch: grit keys each translation by a hash of the
+English text. Changing the English changes the ID, and the translation is no
+longer found. The five strings the first 0001 changed showed English in every
+language ("Instellingen: About BrowserLT" in Dutch). The script computes each
+message's ID before and after the rename with grit itself and moves the
+translations to the new IDs.
+
+Result on the tree: 694 messages renamed, 46,494 translations moved; a second
+run prints `changed=0`. Checked in the running app, About page title:
+
+| Language | Upstream | First 0001 | Now |
+|---|---|---|---|
+| en | Settings – About Chromium | Settings – About BrowserLT | Settings – About BrowserLT |
+| nl | Instellingen: Over Chromium | Instellingen: About BrowserLT | Instellingen: Over BrowserLT |
+| de | Einstellungen – Über Chromium | Einstellungen – About BrowserLT | Einstellungen – Über BrowserLT |
+
+The language was set with `defaults write <bundle id> AppleLanguages '(nl)'`
+and removed afterwards; `--lang` and `-AppleLanguages` on the command line
+have no effect here.
+
+Left as "Chromium", on purpose:
+
+- "The Chromium Authors" (2 messages) and the link text in "made possible by
+  the Chromium open source project" (2), in every language.
+- "ChromiumOS" (18 messages, ChromeOS-only).
+- Two `<ex>` examples for translators in `settings_strings.grdp` and
+  `generated_resources.grd`; examples are never shown.
+- Hindi and Nepali write the name in Devanagari; those are untouched.
+
+"Chromium iOS" became "BrowserLT iOS" in two iOS-only strings.
