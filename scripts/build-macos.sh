@@ -9,7 +9,7 @@
 # Stages, each skipped when already done, so an interrupted run resumes:
 #   1. prerequisites
 #   2. apply the BrowserLT patch series (each patch checked against the tree)
-#      and rename Chromium to BrowserLT in the interface strings
+#      rename Chromium in the interface strings, and copy in our icons
 #   3. compile with a fixed job count and a memory guard
 #   4. sign locally (plain ad-hoc) and copy the app to build/
 #
@@ -74,6 +74,29 @@ done < "$ROOT/patches/series"
 # Interface strings: rewritten in the tree, not patched (about 700 strings and
 # their translations). Prints changed=0 when the tree is already rebranded.
 python3 "$ROOT/scripts/rebrand_strings.py" "$SRC" || die "renaming the interface strings failed"
+
+# Icons: images cannot go in a patch, so they live in branding/icon (made by
+# scripts/make-icon.py) and are copied over Chromium's. Only changed files are
+# copied, so ninja does not rebuild for nothing.
+ICON="$ROOT/branding/icon"
+THEME="$SRC/chrome/app/theme"
+while read -r from to; do
+  [[ -f "$ICON/$from" ]] || die "icon file missing: branding/icon/$from (run scripts/make-icon.py)"
+  cmp -s "$ICON/$from" "$THEME/$to" || cp "$ICON/$from" "$THEME/$to"
+done <<'ICONS'
+app.icns     chromium/mac/app.icns
+Assets.car   chromium/mac/Assets.car
+logo_16.png  chromium/product_logo_16.png
+logo_24.png  chromium/product_logo_24.png
+logo_48.png  chromium/product_logo_48.png
+logo_64.png  chromium/product_logo_64.png
+logo_128.png chromium/product_logo_128.png
+logo_256.png chromium/product_logo_256.png
+logo_16.png  default_100_percent/chromium/product_logo_16.png
+logo_32.png  default_100_percent/chromium/product_logo_32.png
+logo_32.png  default_200_percent/chromium/product_logo_16.png
+logo_64.png  default_200_percent/chromium/product_logo_32.png
+ICONS
 
 # 3. Compile, with a guard that stops ninja before memory runs out.
 # Only this build's ninja is watched and stopped, never another one on the
