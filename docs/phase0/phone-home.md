@@ -36,6 +36,10 @@ Run 3 was on the build before patch 0007. Two more runs on `build/BrowserLT-v1-a
 | 4 | new-tab page | 600 s | PASS: 0 requests, 0 sockets |
 | 5 | `chrome://settings/` (passed on the command line) | 90 s | PASS: 0 requests, 0 sockets |
 
+| 6 | new-tab page, stricter script (counts DNS lookups and connections, fails on a crash or an incomplete log) | 600 s | PASS: 0 requests, 0 DNS lookups or connections, 0 sockets |
+
+Run 6 was on `build/BrowserLT-test.app`: patches 0001-0007 with the second version of 0007, and the renamed strings.
+
 Run 5 starts on the settings page instead of opening and closing it from the menu. That the page rendered was not seen (no screenshot); the browser opens a URL given on the command line, so this is the expected behaviour, not a checked one.
 
 ## What this does and does not show
