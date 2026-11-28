@@ -301,3 +301,16 @@ Left as "Chromium", on purpose:
 - Hindi and Nepali write the name in Devanagari; those are untouched.
 
 "Chromium iOS" became "BrowserLT iOS" in two iOS-only strings.
+
+### Renamed to "LT Browser" / "LT" (2026-11-28)
+
+At the project owner's request the app is "LT Browser" (app, helpers,
+framework, Dock and Finder) and the menu bar and interface text say "LT".
+`rebrand_strings.py` reads `PRODUCT_SHORTNAME` from `BRANDING` and also
+renames the earlier "BrowserLT", so the existing tree switched over in one
+run (694 messages). Checked in the running app: About page "Settings – About
+LT", Dutch "Instellingen: Over LT"; blocking proof and a 120 s phone-home run
+pass. The bundle id (`io.github.eltycodespace.BrowserLT`), profile folder
+(`~/Library/Application Support/BrowserLT`) and keychain item keep the
+project name, so an existing profile keeps working. The build output is now
+`build/LT Browser.app` (and `build/LT Browser-test.app` for tests).

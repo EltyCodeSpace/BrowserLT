@@ -2,9 +2,13 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-"""Rename Chromium to BrowserLT in the branded interface strings.
+"""Rename Chromium to the product name in the branded interface strings.
 
 Usage: rebrand_strings.py <chromium src dir>
+
+The name is PRODUCT_SHORTNAME from chrome/app/theme/chromium/BRANDING (patch
+0001). "BrowserLT", the project's earlier name, is renamed too, so a tree that
+was rebranded before picks up the new name.
 
 Rewrites chrome/app/chromium_strings.grd, every .grdp it includes,
 components/components_chromium_strings.grd and the .xtb translation files they
@@ -31,7 +35,9 @@ GRDS = (
 # with a no-break space or in Cyrillic ("ОС").
 _CHROMIUM = re.compile(
     r'Chromium(?! Authors|[  ]?(?:OS|ОС)| open source| Flex|<ph name="END_LINK_CHROMIUM)'
+    r'|BrowserLT'
 )
+BRANDING = "chrome/app/theme/chromium/BRANDING"
 # The text of the link to the Chromium project is a credit line. Translations
 # inflect or quote it ("Chromiumi", "„Chromium“"), so keep the whole link text.
 _CREDIT_LINK = re.compile(r'(<ph name="BEGIN_LINK_CHROMIUM".*?<ph name="END_LINK_CHROMIUM")', re.DOTALL)
@@ -43,9 +49,16 @@ _TRANSLATION = re.compile(
 )
 
 
-def rebrand_text(text):
+def rebrand_text(text, name):
     pieces = _CREDIT_LINK.split(text)  # odd indexes are credit links
-    return "".join(p if i % 2 else _CHROMIUM.sub("BrowserLT", p) for i, p in enumerate(pieces))
+    return "".join(p if i % 2 else _CHROMIUM.sub(name, p) for i, p in enumerate(pieces))
+
+
+def product_name(src):
+    for line in _read(pathlib.Path(src, BRANDING)).splitlines():
+        if line.startswith("PRODUCT_SHORTNAME="):
+            return line.split("=", 1)[1].strip()
+    raise ValueError("PRODUCT_SHORTNAME not found in " + BRANDING)
 
 
 def _parse(grd, grit_dir):
@@ -84,16 +97,16 @@ def _parts_and_translations(grd, grit_dir):
     return parts, xtbs
 
 
-def _rewrite_messages(text):
-    return _MESSAGE.sub(lambda m: m.group(1) + rebrand_text(m.group(2)) + m.group(3), text)
+def _rewrite_messages(text, name):
+    return _MESSAGE.sub(lambda m: m.group(1) + rebrand_text(m.group(2), name) + m.group(3), text)
 
 
-def rewrite_xtb(xtb_text, id_map):
+def rewrite_xtb(xtb_text, id_map, name):
     def sub(m):
         old = m.group(2)
         if old not in id_map:
             return m.group(0)
-        return m.group(1) + id_map[old] + m.group(3) + rebrand_text(m.group(4)) + m.group(5)
+        return m.group(1) + id_map[old] + m.group(3) + rebrand_text(m.group(4), name) + m.group(5)
 
     return _TRANSLATION.sub(sub, xtb_text)
 
@@ -109,13 +122,13 @@ def _write_if_changed(path, old, new):
             f.write(new)
 
 
-def _rebrand_grd(src, rel, grit_dir):
+def _rebrand_grd(src, rel, grit_dir, name):
     grd = src / rel
     parts, xtbs = _parts_and_translations(grd, grit_dir)
     before = message_ids(grd, grit_dir)
     originals = {path: _read(path) for path in [grd] + parts}
     for path, text in originals.items():
-        _write_if_changed(path, text, _rewrite_messages(text))
+        _write_if_changed(path, text, _rewrite_messages(text, name))
     after = message_ids(grd, grit_dir)
 
     def fail(reason):
@@ -135,7 +148,7 @@ def _rebrand_grd(src, rel, grit_dir):
 
     for path in xtbs:
         text = _read(path)
-        _write_if_changed(path, text, rewrite_xtb(text, id_map))
+        _write_if_changed(path, text, rewrite_xtb(text, id_map, name))
     return sum(1 for (_, old), (_, new) in zip(before, after) if old != new)
 
 
@@ -149,9 +162,10 @@ def main(argv):
     # rerun would find no changed IDs and leave the translations orphaned.
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    name = product_name(src)
     total = 0
     for rel in GRDS:
-        changed = _rebrand_grd(src, rel, grit_dir)
+        changed = _rebrand_grd(src, rel, grit_dir, name)
         if changed is None:
             return 2
         total += changed

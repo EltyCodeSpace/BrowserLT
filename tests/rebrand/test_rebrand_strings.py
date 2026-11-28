@@ -18,52 +18,56 @@ needs_grit = pytest.mark.skipif(not GRIT_DIR.is_dir(), reason="Chromium source t
 
 
 def test_product_name_replaced():
-    assert rebrand_text("Set Chromium as your default browser") == "Set BrowserLT as your default browser"
+    assert rebrand_text("Set Chromium as your default browser", "LT") == "Set LT as your default browser"
 
 
 def test_credit_lines_kept():
-    assert rebrand_text("Copyright 2026 The Chromium Authors") == "Copyright 2026 The Chromium Authors"
+    assert rebrand_text("Copyright 2026 The Chromium Authors", "LT") == "Copyright 2026 The Chromium Authors"
     s = 'made possible by the <ph name="BEGIN_LINK_CHROMIUM">&lt;a&gt;</ph>Chromium<ph name="END_LINK_CHROMIUM">&lt;/a&gt;</ph> open source project'
-    assert rebrand_text(s) == s
+    assert rebrand_text(s, "LT") == s
 
 
 def test_other_products_kept():
-    assert rebrand_text("Chromium OS") == "Chromium OS"
-    assert rebrand_text("ChromiumOS") == "ChromiumOS"
+    assert rebrand_text("Chromium OS", "LT") == "Chromium OS"
+    assert rebrand_text("ChromiumOS", "LT") == "ChromiumOS"
 
 
 def test_inflected_forms_replaced():  # translations attach suffixes
-    assert rebrand_text("Chromiumu") == "BrowserLTu"
+    assert rebrand_text("Chromiumu", "LT") == "LTu"
+
+
+def test_earlier_name_renamed():  # trees rebranded as BrowserLT pick up the new name
+    assert rebrand_text("Over BrowserLT", "LT") == "Over LT"
 
 
 def test_rewrite_xtb_moves_ids_and_text():
     xtb = '<translation id="111">Over Chromium</translation>\n<translation id="222">Ander</translation>'
-    out = rewrite_xtb(xtb, {"111": "999"})
-    assert '<translation id="999">Over BrowserLT</translation>' in out
+    out = rewrite_xtb(xtb, {"111": "999"}, "LT")
+    assert '<translation id="999">Over LT</translation>' in out
     assert '<translation id="222">Ander</translation>' in out  # unmapped: untouched
 
 
 def test_rewrite_xtb_leaves_unmapped_chromium_alone():
     xtb = '<translation id="333">Chromium</translation>'
-    assert rewrite_xtb(xtb, {}) == xtb
+    assert rewrite_xtb(xtb, {}, "LT") == xtb
 
 
 def test_xtb_placeholders_survive():
     xtb = '<translation id="1">Chromium <ph name="BEGIN_LINK_CHROMIUM"/>Chromium<ph name="END_LINK_CHROMIUM"/></translation>'
-    assert rewrite_xtb(xtb, {"1": "2"}) == (
-        '<translation id="2">BrowserLT <ph name="BEGIN_LINK_CHROMIUM"/>Chromium<ph name="END_LINK_CHROMIUM"/></translation>'
+    assert rewrite_xtb(xtb, {"1": "2"}, "LT") == (
+        '<translation id="2">LT <ph name="BEGIN_LINK_CHROMIUM"/>Chromium<ph name="END_LINK_CHROMIUM"/></translation>'
     )
 
 
 def test_translated_credit_link_kept():  # et, lt, iw inflect or quote the linked name
     for linked in ("Chromiumi", "„Chromium“", " Chromium‏"):
         s = 'Chromiumi pakkuda <ph name="BEGIN_LINK_CHROMIUM" />%s<ph name="END_LINK_CHROMIUM" /> projekt' % linked
-        assert rebrand_text(s) == s.replace("Chromiumi pakkuda", "BrowserLTi pakkuda", 1)
+        assert rebrand_text(s, "LT") == s.replace("Chromiumi pakkuda", "LTi pakkuda", 1)
 
 
 def test_translated_chromium_os_kept():  # de uses a no-break space, sr Cyrillic
-    assert rebrand_text("Chromium OS konnte die Chromium-Daten") == "Chromium OS konnte die BrowserLT-Daten"
-    assert rebrand_text("Chromium ОС није") == "Chromium ОС није"
+    assert rebrand_text("Chromium OS konnte die Chromium-Daten", "LT") == "Chromium OS konnte die LT-Daten"
+    assert rebrand_text("Chromium ОС није", "LT") == "Chromium ОС није"
 
 
 GRD = """<?xml version="1.0" encoding="UTF-8"?>
@@ -108,6 +112,9 @@ def _tree(tmp_path):
         GRD.replace('<file path="s_nl.xtb" lang="nl" />', "").replace('<part file="s.grdp" />', ""),
         encoding="utf-8",
     )
+    theme = tmp_path / "chrome/app/theme/chromium"
+    theme.mkdir(parents=True)
+    (theme / "BRANDING").write_text("PRODUCT_FULLNAME=LT Browser\nPRODUCT_SHORTNAME=LT\n", encoding="utf-8")
     (tmp_path / "tools").mkdir()
     (tmp_path / "tools/grit").symlink_to(GRIT_DIR)
     return app / "chromium_strings.grd"
@@ -139,7 +146,7 @@ def test_cli_moves_translations_and_second_run_changes_nothing(tmp_path):
     new_id = message_ids(grd, GRIT_DIR)[2][1]
     assert new_id != old_id
     out = xtb.read_text(encoding="utf-8")
-    assert '<translation id="%s">Over BrowserLT</translation>' % new_id in out
+    assert '<translation id="%s">Over LT</translation>' % new_id in out
     assert '<translation id="%s">De auteurs van Chromium</translation>' % credit_id in out
     assert "Google Chrome for Testing" in grd.read_text(encoding="utf-8")
 

@@ -1,8 +1,9 @@
 # This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #
-# Rebrand the macOS build as BrowserLT: BRANDING drives the app, helper and
-# framework names and the bundle id. Interface strings are renamed by
-# scripts/rebrand_strings.py, not by this patch.
+# Rebrand the macOS build: the app, helper and framework names are "LT Browser"
+# (PRODUCT_FULLNAME); the menu bar and all interface text say "LT"
+# (PRODUCT_SHORTNAME, which scripts/rebrand_strings.py reads). The bundle id,
+# profile folder and keychain item keep the project name BrowserLT (patch 0006).
 --- a/chrome/app/theme/chromium/BRANDING
 +++ b/chrome/app/theme/chromium/BRANDING
 @@ -1,10 +1,10 @@
@@ -12,12 +13,12 @@
 -PRODUCT_SHORTNAME=Chromium
 -PRODUCT_INSTALLER_FULLNAME=Chromium Installer
 -PRODUCT_INSTALLER_SHORTNAME=Chromium Installer
-+COMPANY_FULLNAME=The BrowserLT Authors
-+COMPANY_SHORTNAME=The BrowserLT Authors
-+PRODUCT_FULLNAME=BrowserLT
-+PRODUCT_SHORTNAME=BrowserLT
-+PRODUCT_INSTALLER_FULLNAME=BrowserLT Installer
-+PRODUCT_INSTALLER_SHORTNAME=BrowserLT Installer
++COMPANY_FULLNAME=The LT Browser Authors
++COMPANY_SHORTNAME=The LT Browser Authors
++PRODUCT_FULLNAME=LT Browser
++PRODUCT_SHORTNAME=LT
++PRODUCT_INSTALLER_FULLNAME=LT Browser Installer
++PRODUCT_INSTALLER_SHORTNAME=LT Browser Installer
  COPYRIGHT=Copyright @LASTCHANGE_YEAR@ The Chromium Authors. All rights reserved.
 -MAC_BUNDLE_ID=io.ungoogled-software.ungoogled-chromium
 +MAC_BUNDLE_ID=io.github.eltycodespace.BrowserLT
