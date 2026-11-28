@@ -19,7 +19,9 @@ Why this tag: `origin/HEAD` points to `origin/master`, and `git describe --tags 
 
 ## Status
 
-APP_PATH: not built yet
+APP_PATH=third_party/ungoogled-chromium-macos/build/src/out/Default/Chromium.app
+
+Built on 2026-11-28 02:15 (unmodified upstream, Chromium 157.0.8103.78, arm64). A copy is kept at `build/Chromium-upstream.app` (git-ignored). See "Build record" at the end of this file for what it took.
 
 Step 1 (full Xcode) is not done. Steps 7 to 9 (install, build, run) have not been started.
 
@@ -192,3 +194,38 @@ build.sh calls the retrieve script directly (build.sh:58, 60, 90), so the sheban
 What the README says, verbatim (README.md:75): "Install Python 3 via Homebrew: `brew install python@3.13` (Python 3.13 or earlier required for the depot_tools)". The files state no lower bound; 3.9 is my floor, not from the files. Allowed range used by the check: 3.9 to 3.13.
 
 This machine: `python3` is `/opt/homebrew/bin/python3` = 3.14.7, so it is out of range. `python3.13` (3.13.15) is also installed, and `/opt/homebrew/opt/python@3.13/libexec/bin/python3` resolves to it. Putting that directory first on PATH is a way to make plain `python3` resolve to 3.13 (I ran only `python3 -V` there; I installed nothing). pip3 on that PATH is 3.13's pip, which is the one README step 2 needs. The check script reports PySocks/httplib2 only once `python3` is in range, so the module test and the version test always use the same interpreter.
+
+## Build record (2026-11-27 to 2026-11-28)
+
+Machine: Apple Silicon, 18 cores (6 performance, 12 efficiency), 48 GB RAM, macOS 27.2.1, Xcode 27.2 (27B52).
+
+### What it took
+
+| Attempt | Command | Result |
+|---|---|---|
+| 1 | `MACOS_AD_HOC_SIGNING=1 ./build.sh arm64` | Failed after 10 min 39 s at `tools/rust/build_bindgen.py`. |
+| 2 | same, plus `-s /Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk` | Passed bindgen, crubit and `gn gen`. Compiled 8,560 of 57,794 steps, then the Mac panicked at 23:58. |
+| 3 to 5 | `ninja -j N -C out/Default chrome chromedriver` in `build/src` (N = 8, then 12, then 16) | Resumed from the existing `out/Default`. Finished 02:15 with exit code 0 and no failed steps. |
+
+Times: preparation (clone, prune, patch, domain substitution, toolchains) about 10 minutes. Compiling about 2 hours 35 minutes of wall-clock time in total (about 20 minutes at 20 jobs before the panic, the rest mostly at 16 jobs).
+
+Disk: `third_party/ungoogled-chromium-macos/build` is 39 GB after the build. The app is 373 MB; the disk image is 145 MB.
+
+### Problems found, with cause and fix
+
+1. **Xcode 27.2's SDK cannot be used.** Chromium 157's bundled linker (`ld64.lld`) fails to read the SDK's `.tbd` files ("unknown target"; the SDK lists `arm64e.x1-macos`), so system libraries are not linked. Fix: pass `-s` with the macOS 26.5 SDK from the Command Line Tools (documented at README.md:119-127). Chromium's official SDK for this version is 27.0, which is not installed here.
+2. **Default parallelism exhausts memory.** `build.sh` runs `ninja` with no `-j`, which is 20 jobs on this machine. With other apps open this used all 48 GB: the panic report shows about 14 MB free, about 32 GB compressed and 19 swap files ("watchdog timeout: no checkins from watchdogd in 94 seconds"). Fix: always pass `-j`. At 16 jobs with other apps closed, free memory never went below 81% and the CPU was fully used, so more jobs would not be faster.
+3. **`build.sh` cannot resume** (it deletes `out/` at line 54). Resuming means running `ninja` directly in `build/src`, with `PATH` set to the Python 3.13 environment and `SDKROOT` set to the chosen SDK.
+4. **The ad-hoc signed app does not start.** `sign_and_package_app.sh` signs with the hardened runtime and library validation. With an ad-hoc signature there is no team ID, and macOS refuses to load the framework ("mapping process and mapped file (non-platform) have different Team IDs"). Fix for local builds: `codesign --force --deep --sign - <app>` (plain ad-hoc signature, no hardened runtime). A distributable build needs a real Developer ID.
+5. **First start can hang on a keychain prompt.** Chromium asks macOS for a "Safe Storage" keychain item. Automated launches must pass `--use-mock-keychain`.
+6. **`sign_and_package_app.sh` hard-codes "Chromium Helper"** names, so it will not work once the product is renamed.
+
+### Checks on the built app
+
+- `Chromium --version` prints `Chromium 157.0.8103.78`.
+- Headless load of `https://example.com` with a fresh profile returns the page (title "Example Domain").
+- Windowed start with a fresh profile: 8 processes, 769 MB resident in total after 12 seconds with one tab.
+
+### A memory guard for builds
+
+During attempts 3 to 5 a small watcher sampled `memory_pressure` every second and was set to stop `ninja` if free memory fell below 20%, or fell 12 points within 5 seconds while under 50%. It never triggered. The build script should include this.
