@@ -9,12 +9,28 @@ fresh profile, then drives the browser with chromedriver and loads a local
 page with one image from example.org and one from example.com (both mapped to
 this machine, so nothing leaves it).
 
-Usage: proof_macos.py <app bundle> <chromedriver> <ruleset_converter>
-Prints "blocked=[a, b]" where 1 means the image loaded and 0 that it did not.
-Exit 0 when example.org is blocked and example.com is not ([0, 1]), the
-browser indexed the ruleset, and the local server never received a request
-for example.org; 1 when not; 2 when the test could not run (the app is
-already running, the page never loaded).
+Usage: proof_macos.py <app bundle> <chromedriver> <ruleset_converter> [mode]
+
+Modes (default: plain):
+  plain        load http://localhost/plain.html; expect [0, 1].
+  allow-final  Ads setting "allow" for the final origin (localhost) only, page
+               reached through a redirect from start.test; expect [1, 1].
+  allow-start  Ads setting "allow" for the redirecting origin (start.test)
+               only. First a page loaded directly on start.test must give
+               [1, 1] (proves the seeded setting works), then the redirect to
+               localhost must give [0, 1].
+  file         the same page from a file:// URL; expect [1, 1] (only http(s)
+               pages are filtered).
+
+The Ads setting is seeded into the fresh profile's Preferences before launch.
+After the browser has quit, its rewritten Preferences must hold no
+subresource_filter_data (ADS_DATA) entry.
+
+Prints "blocked=[a, b]" per step, where 1 means the image loaded and 0 that it
+did not. Exit 0 when every step matches, the browser indexed the ruleset, the
+local server never received a request for a blocked image and Preferences hold
+no ADS_DATA; 1 when not; 2 when the test could not run (the app is already
+running, the page never loaded).
 """
 
 import http.server
@@ -32,11 +48,15 @@ import urllib.request
 
 GIF = bytes.fromhex(
     "47494638396101000100800000000000ffffff21f90401000000002c00000000010001000002024401003b")
+# {tag} gives every step its own image URLs, so no step is served from cache
+# and the server log tells the steps apart.
 PAGE = """<!doctype html><title>BrowserLT blocking proof</title>
 <script>window.a = null; window.b = null;</script>
-<img src="http://example.org:{port}/x.gif" onload="window.a=1" onerror="window.a=0">
-<img src="http://example.com:{port}/x.gif" onload="window.b=1" onerror="window.b=0">
+<img src="http://example.org:{port}/x.gif?{tag}" onload="window.a=1" onerror="window.a=0">
+<img src="http://example.com:{port}/x.gif?{tag}" onload="window.b=1" onerror="window.b=0">
 """
+MODES = ("plain", "allow-final", "allow-start", "file")
+ALLOW = 1  # CONTENT_SETTING_ALLOW
 
 
 def free_port():
@@ -54,10 +74,11 @@ def call(method, url, body=None, timeout=60):
 
 
 def main(argv):
-    if len(argv) != 4:
+    if len(argv) not in (4, 5) or (len(argv) == 5 and argv[4] not in MODES):
         print(__doc__, file=sys.stderr)
         return 2
-    app, driver, converter = (pathlib.Path(p).resolve() for p in argv[1:])
+    mode = argv[4] if len(argv) == 5 else "plain"
+    app, driver, converter = (pathlib.Path(p).resolve() for p in argv[1:4])
     with open(app / "Contents" / "Info.plist", "rb") as f:
         binary = app / "Contents" / "MacOS" / plistlib.load(f)["CFBundleExecutable"]
 
@@ -65,11 +86,12 @@ def main(argv):
         print(f"proof_macos: {app} is already running; quit it first", file=sys.stderr)
         return 2
     work = pathlib.Path(tempfile.mkdtemp(prefix="browserlt-adblock-"))
+    profile = work / "profile"
     driver_proc = None
     server = None
     try:
         # 1. The ruleset, inside the fresh profile.
-        rules = work / "profile" / "Subresource Filter" / "Unindexed Rules" / "9.99.0"
+        rules = profile / "Subresource Filter" / "Unindexed Rules" / "9.99.0"
         rules.mkdir(parents=True)
         (work / "list.txt").write_text("[Adblock Plus 2.0]\n! BrowserLT proof list\n||example.org^\n")
         subprocess.run(
@@ -81,23 +103,55 @@ def main(argv):
             "manifest_version": 2, "name": "Subresource Filter Rules",
             "version": "9.99.0", "ruleset_format": 1}))
 
-        # 2. A local web server for the page and the image.
+        # 2. A local web server for the pages, the image and a redirect.
         site = work / "site"
         site.mkdir()
         port = free_port()
         (site / "x.gif").write_bytes(GIF)
-        (site / "t.html").write_text(PAGE.format(port=port))
-        handler = lambda *a, **k: http.server.SimpleHTTPRequestHandler(*a, directory=str(site), **k)
-        hosts_seen = []
+        for tag in ("plain", "direct", "redirect", "file"):
+            (site / f"{tag}.html").write_text(PAGE.format(port=port, tag=tag))
+        requests_seen = []  # (host, path)
 
-        def log_host(handler_self, *a):
-            hosts_seen.append(handler_self.headers.get("Host", "").split(":")[0])
+        class Handler(http.server.SimpleHTTPRequestHandler):
+            def __init__(self, *a, **k):
+                super().__init__(*a, directory=str(site), **k)
 
-        http.server.SimpleHTTPRequestHandler.log_message = log_host
-        server = http.server.ThreadingHTTPServer(("127.0.0.1", port), handler)
+            def do_GET(self):
+                if self.path == "/r":
+                    self.send_response(302)
+                    self.send_header("Location", f"http://localhost:{port}/redirect.html")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                super().do_GET()
+
+            def log_message(self, *a):
+                requests_seen.append((self.headers.get("Host", "").split(":")[0], self.path))
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
         threading.Thread(target=server.serve_forever, daemon=True).start()
 
-        # 3. The browser, through chromedriver.
+        # 3. The Ads setting, seeded into the profile, and the steps to run.
+        exceptions = {}
+        if mode == "allow-final":
+            exceptions = {f"http://localhost:{port},*": {"setting": ALLOW}}
+        elif mode == "allow-start":
+            exceptions = {f"http://start.test:{port},*": {"setting": ALLOW}}
+        if exceptions:
+            seeded = {"profile": {"content_settings": {"exceptions": {
+                "subresource_filter": exceptions}}}}
+            (profile / "Default").mkdir()
+            (profile / "Default" / "Preferences").write_text(json.dumps(seeded))
+            print(f"seeded Preferences: {json.dumps(seeded)}")
+        steps = {  # (url, tag, expected)
+            "plain": [(f"http://localhost:{port}/plain.html", "plain", [0, 1])],
+            "allow-final": [(f"http://start.test:{port}/r", "redirect", [1, 1])],
+            "allow-start": [(f"http://start.test:{port}/direct.html", "direct", [1, 1]),
+                            (f"http://start.test:{port}/r", "redirect", [0, 1])],
+            "file": [((site / "file.html").as_uri(), "file", [1, 1])],
+        }[mode]
+
+        # 4. The browser, through chromedriver.
         dport = free_port()
         driver_proc = subprocess.Popen([str(driver), f"--port={dport}"],
                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -105,39 +159,66 @@ def main(argv):
         base = f"http://127.0.0.1:{dport}"
         session = call("POST", f"{base}/session", {"capabilities": {"alwaysMatch": {
             "goog:chromeOptions": {"binary": str(binary), "args": [
-                f"--user-data-dir={work / 'profile'}", "--use-mock-keychain", "--no-first-run",
-                "--host-resolver-rules=MAP example.org 127.0.0.1, MAP example.com 127.0.0.1",
+                f"--user-data-dir={profile}", "--use-mock-keychain", "--no-first-run",
+                "--host-resolver-rules=MAP example.org 127.0.0.1, MAP example.com 127.0.0.1, "
+                "MAP start.test 127.0.0.1",
             ]}}}})
         sid = session["sessionId"]
+        results = []
         try:
             # Wait until the browser has indexed the ruleset (at most 60 s).
-            data_dir = work / "profile" / "Subresource Filter"
+            data_dir = profile / "Subresource Filter"
             for _ in range(120):
                 if any(data_dir.rglob("Ruleset Data")):
                     break
                 time.sleep(0.5)
-            call("POST", f"{base}/session/{sid}/url", {"url": f"http://localhost:{port}/t.html"})
-            result = None
-            for _ in range(20):
-                result = call("POST", f"{base}/session/{sid}/execute/sync",
-                              {"script": "return [window.a, window.b]", "args": []})
-                if None not in result:
-                    break
-                time.sleep(0.5)
+            for url, tag, _ in steps:
+                call("POST", f"{base}/session/{sid}/url", {"url": url})
+                result = None
+                for _ in range(20):
+                    result = call("POST", f"{base}/session/{sid}/execute/sync",
+                                  {"script": "return [window.a, window.b]", "args": []})
+                    if None not in result:
+                        break
+                    time.sleep(0.5)
+                final = call("GET", f"{base}/session/{sid}/url")
+                results.append((result, final))
         finally:
             call("DELETE", f"{base}/session/{sid}")
 
-        indexed = sorted(str(p.relative_to(work / "profile"))
-                         for p in (work / "profile" / "Subresource Filter").rglob("Ruleset Data"))
-        print(f"blocked={result}")
+        # Let the browser quit on its own, so it writes its Preferences.
+        for _ in range(30):
+            if subprocess.run(["pgrep", "-f", f"user-data-dir={profile}"],
+                              stdout=subprocess.DEVNULL).returncode != 0:
+                break
+            time.sleep(0.5)
+        prefs_file = profile / "Default" / "Preferences"
+        prefs = json.loads(prefs_file.read_text()) if prefs_file.exists() else {}
+        stored = prefs.get("profile", {}).get("content_settings", {}).get("exceptions", {})
+        ads_data = stored.get("subresource_filter_data", {})
+
+        indexed = sorted(str(p.relative_to(profile))
+                         for p in (profile / "Subresource Filter").rglob("Ruleset Data"))
+        print(f"mode: {mode}")
+        ok = True
+        for (url, tag, expected), (result, final) in zip(steps, results):
+            org_requested = ("example.org", f"/x.gif?{tag}") in requests_seen
+            print(f"step {url} -> {final}: blocked={result} expected={expected} "
+                  f"example.org requested={org_requested}")
+            if result is None or result == [None, None]:
+                print("proof_macos: the page did not load", file=sys.stderr)
+                return 2
+            if result != expected or (expected[0] == 0 and org_requested):
+                ok = False
         print(f"indexed ruleset: {indexed if indexed else 'none'}")
-        print(f"hosts the server saw: {sorted(set(hosts_seen))}")
-        if result is None or result == [None, None]:
-            print("proof_macos: the page did not load", file=sys.stderr)
-            return 2
-        if result == [0, 1] and indexed and "example.org" not in hosts_seen:
-            return 0
-        return 1
+        print(f"hosts the server saw: {sorted(set(h for h, _ in requests_seen))}")
+        print(f"Preferences written by the browser: {prefs_file.exists()}")
+        print(f"exit_type in Preferences: {prefs.get('profile', {}).get('exit_type')}")
+        print(f"stored subresource_filter (Ads): {json.dumps(stored.get('subresource_filter', {}))}")
+        print(f"stored subresource_filter_data (ADS_DATA): {json.dumps(ads_data)}")
+        if not prefs_file.exists() or ads_data or not indexed:
+            ok = False
+        return 0 if ok else 1
     except Exception as e:  # the test itself failed to run
         print(f"proof_macos: {type(e).__name__}: {e}", file=sys.stderr)
         return 2
@@ -151,7 +232,7 @@ def main(argv):
         if server is not None:
             server.shutdown()
         # Only this run's browser: its processes carry this run's profile path.
-        subprocess.run(["pkill", "-9", "-f", f"user-data-dir={work / 'profile'}"], check=False)
+        subprocess.run(["pkill", "-9", "-f", f"user-data-dir={profile}"], check=False)
         shutil.rmtree(work, ignore_errors=True)
 
 

@@ -229,4 +229,28 @@ Still open:
 - Not tested with a full-size list: load time, ruleset size and memory are unknown.
 - The bundled-ruleset location inside the app was not tried; only the profile location.
 - Blocking is network-only. Page elements are not hidden.
-- Every visited site gets a site-data record for the Ads setting; private-window behaviour was not checked.
+- Private-window behaviour was not checked.
+
+## Patch 0007, second version (2026-11-28)
+
+A review of the first version found that it decided at the start of a navigation, on the start URL, so the per-site Ads setting was checked before redirects; that it also filtered chrome://, file:// and extension pages; that its logic sat inside a Chromium file; and that it wrote an "activated" Ads record (ADS_DATA) into Preferences for every site visited, which also made Site Settings list every site as having intrusive ads.
+
+The second version replaces the "Patch (a)" shape above in one respect: it does not call `ProfileInteractionManager::OnPageActivationComputed`, because that call is what writes ADS_DATA.
+
+- New throttle in our own files: `components/subresource_filter/content/browser/browserlt_page_activation_throttle.{h,cc}`. It decides at `WillProcessResponse`, on the final URL after redirects, and only for http and https.
+- Ads setting "allow" for the final site: not filtered. Default or "block": filtered.
+- Hooks in Chromium files: one `else` branch in `content_subresource_filter_throttle_manager.cc` that adds the throttle when there is no Safe Browsing database, the existing early return that keeps the "ads blocked" UI off (showing it would also write ADS_DATA), and a read-only `GetAdsContentSetting()` on `ProfileInteractionManager`.
+- There is no screen to set "allow" yet: ungoogled-chromium hides the Ads category in Site Settings. Today it can only come from Preferences or policy.
+
+`tests/adblock/proof_macos.py` now takes a mode. Results on `build/BrowserLT-v2-adblock.app`:
+
+| Mode | What it does | Result |
+|---|---|---|
+| plain | page with both images | example.org blocked, example.com loaded; server never saw example.org |
+| allow-final | "allow" on the final site, reached through a redirect | both loaded |
+| allow-start | "allow" only on the redirecting start site | direct load on the start site: both loaded; through the redirect: example.org blocked |
+| file:// | same page from a file | both loaded (not filtered) |
+
+After each run Preferences held no ADS_DATA entry. The same check on the first version (`build/BrowserLT-v1-adblock.app`) shows an `{"Activated": true}` entry for the test site, so the check does catch it. A 120-second phone-home run on the second version passed.
+
+Not tested: chrome://, data: and extension pages (covered by the scheme check only), prerender, private windows.
