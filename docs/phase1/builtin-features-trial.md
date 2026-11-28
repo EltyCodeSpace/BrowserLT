@@ -160,3 +160,9 @@ Things the code shows that the later tasks must deal with:
 - Opening a saved tab group leaves focus mode (`tab_group_sync_delegate_desktop.cc:182`). Task 3 must check that switching Spaces does not go through that path, or handles it.
 - Glass needs macOS 26 or later, is off by default on Intel Macs, is switched off by battery saver, window capture, fullscreen, an extension theme and the user's own setting, and only one window has it at a time. The sidebar needs an opaque look for all of those (Task 2). The trial did not show which of two open windows is in glass.
 - The trial did not cover the two-finger swipe, the right-click entry, restart, or dark mode.
+
+## Owner check of the glass sidebar (patch 0009), 2026-11-28
+
+The owner opened the build with patch 0009, opened Settings, and reported
+"looks ok". They did not say separately whether they tried dark mode or the
+glass switch in Settings, so those two are recorded as not confirmed.
