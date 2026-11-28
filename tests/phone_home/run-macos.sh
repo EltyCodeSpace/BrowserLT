@@ -25,6 +25,8 @@ app="${1:?usage: run-macos.sh <app bundle> [seconds] [extra browser args...]}"
 seconds="${2:-600}"
 shift; [[ $# -gt 0 ]] && shift
 app="$(cd "$app" && pwd)"
+[[ "$seconds" =~ ^[0-9]+$ ]] || { echo "run-macos: seconds must be a whole number" >&2; exit 2; }
+command -v lsof >/dev/null || { echo "run-macos: lsof not found" >&2; exit 2; }
 exe="$app/Contents/MacOS/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")"
 
 if pgrep -f "$app/Contents/" >/dev/null; then
@@ -47,13 +49,18 @@ trap cleanup EXIT
 # the test period, so the log is complete.
 "$exe" --use-mock-keychain --user-data-dir="$work/profile" --no-first-run \
   --log-net-log="$work/netlog.json" --net-log-duration="$seconds" "$@" >/dev/null 2>&1 &
+browser_pid=$!
 
 sleep 3
 pgrep -f "$app/Contents/" >/dev/null || { echo "run-macos: the browser did not start" >&2; exit 2; }
 
 end=$((SECONDS + seconds + 8))   # a few seconds past the log's own end
 : > "$work/sockets.txt"
+samples=0
 while (( SECONDS < end )); do
+  # A browser that dies mid-run leaves a log that looks clean; that is an error.
+  kill -0 "$browser_pid" 2>/dev/null || { echo "run-macos: the browser exited during the test" >&2; exit 2; }
+  samples=$((samples + 1))
   for pid in $(pgrep -f "$app/Contents/" || true); do
     # lsof exits 1 when a process has no sockets, which is the normal case.
     { lsof -nP -a -p "$pid" -i 2>/dev/null || true; } | awk 'NR>1 {print $1, $8, $9, $10}'
@@ -65,9 +72,10 @@ pkill -TERM -f "$app/Contents/" 2>/dev/null || true
 for _ in $(seq 1 25); do pgrep -f "$app/Contents/" >/dev/null || break; sleep 1; done
 
 set +e
-python3 "$here/netlog_requests.py" "$work/netlog.json"
+python3 "$here/netlog_requests.py" --strict "$work/netlog.json"
 log_rc=$?
 set -e
+(( samples > 0 )) || { echo "run-macos: no socket samples were taken" >&2; exit 2; }
 sockets="$(sort -u "$work/sockets.txt")"
 if [[ -n "$sockets" ]]; then
   echo "sockets held by the browser:"

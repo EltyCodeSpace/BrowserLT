@@ -43,7 +43,7 @@ Run 5 starts on the settings page instead of opening and closing it from the men
 - It covers an idle browser with a fresh profile and the new-tab page open, with no extensions.
 - It does **not** cover opening and closing the settings page from the menu, which the design's test includes. Run 5 covers starting on it. Driving the UI needs a macOS permission prompt answered by a person.
 - It does not cover a browser that is being used: features that only talk to the network when triggered (extension install or update, spell-check download, search suggestions, translate) are not exercised.
-- No packet capture was run (it needs `sudo`). The `lsof` sampling is the independent check instead. A connection shorter than about 2 seconds could be missed by the sampling, but it would still be in the network log.
+- No packet capture was run (it needs `sudo`). The `lsof` sampling is the independent check instead. A connection shorter than about 2 seconds could be missed by the sampling. Runs 1 to 5 counted only URL requests in the network log, so a DNS lookup or a preconnect without a request could have been missed by both halves. Since 2026-11-28 the parser also fails on DNS lookups, TCP/UDP/SSL connections and QUIC sessions, and the script fails if the browser exits during the run or the log is incomplete. Runs 1 to 5 need repeating with the stricter script.
 - The project has no update check yet, so "zero other than the update check" is simply zero for now.
 
 ## Remaining requests

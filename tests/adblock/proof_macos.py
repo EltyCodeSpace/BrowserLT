@@ -11,8 +11,10 @@ this machine, so nothing leaves it).
 
 Usage: proof_macos.py <app bundle> <chromedriver> <ruleset_converter>
 Prints "blocked=[a, b]" where 1 means the image loaded and 0 that it did not.
-Exit 0 when example.org is blocked and example.com is not ([0, 1]), 1 when not,
-2 when the test could not run.
+Exit 0 when example.org is blocked and example.com is not ([0, 1]), the
+browser indexed the ruleset, and the local server never received a request
+for example.org; 1 when not; 2 when the test could not run (the app is
+already running, the page never loaded).
 """
 
 import http.server
@@ -59,6 +61,9 @@ def main(argv):
     with open(app / "Contents" / "Info.plist", "rb") as f:
         binary = app / "Contents" / "MacOS" / plistlib.load(f)["CFBundleExecutable"]
 
+    if subprocess.run(["pgrep", "-f", f"{app}/Contents/"], stdout=subprocess.DEVNULL).returncode == 0:
+        print(f"proof_macos: {app} is already running; quit it first", file=sys.stderr)
+        return 2
     work = pathlib.Path(tempfile.mkdtemp(prefix="browserlt-adblock-"))
     driver_proc = None
     server = None
@@ -83,7 +88,12 @@ def main(argv):
         (site / "x.gif").write_bytes(GIF)
         (site / "t.html").write_text(PAGE.format(port=port))
         handler = lambda *a, **k: http.server.SimpleHTTPRequestHandler(*a, directory=str(site), **k)
-        http.server.SimpleHTTPRequestHandler.log_message = lambda *a: None
+        hosts_seen = []
+
+        def log_host(handler_self, *a):
+            hosts_seen.append(handler_self.headers.get("Host", "").split(":")[0])
+
+        http.server.SimpleHTTPRequestHandler.log_message = log_host
         server = http.server.ThreadingHTTPServer(("127.0.0.1", port), handler)
         threading.Thread(target=server.serve_forever, daemon=True).start()
 
@@ -100,7 +110,12 @@ def main(argv):
             ]}}}})
         sid = session["sessionId"]
         try:
-            time.sleep(12)  # let the browser index the ruleset
+            # Wait until the browser has indexed the ruleset (at most 60 s).
+            data_dir = work / "profile" / "Subresource Filter"
+            for _ in range(120):
+                if any(data_dir.rglob("Ruleset Data")):
+                    break
+                time.sleep(0.5)
             call("POST", f"{base}/session/{sid}/url", {"url": f"http://localhost:{port}/t.html"})
             result = None
             for _ in range(20):
@@ -116,7 +131,11 @@ def main(argv):
                          for p in (work / "profile" / "Subresource Filter").rglob("Ruleset Data"))
         print(f"blocked={result}")
         print(f"indexed ruleset: {indexed if indexed else 'none'}")
-        if result == [0, 1]:
+        print(f"hosts the server saw: {sorted(set(hosts_seen))}")
+        if result is None or result == [None, None]:
+            print("proof_macos: the page did not load", file=sys.stderr)
+            return 2
+        if result == [0, 1] and indexed and "example.org" not in hosts_seen:
             return 0
         return 1
     except Exception as e:  # the test itself failed to run
@@ -131,7 +150,8 @@ def main(argv):
                 driver_proc.kill()
         if server is not None:
             server.shutdown()
-        subprocess.run(["pkill", "-9", "-f", f"{app}/Contents/"], check=False)
+        # Only this run's browser: its processes carry this run's profile path.
+        subprocess.run(["pkill", "-9", "-f", f"user-data-dir={work / 'profile'}"], check=False)
         shutil.rmtree(work, ignore_errors=True)
 
 

@@ -52,17 +52,19 @@ mkdir -p "$ROOT/build"
 # (no marker file: a marker outside the tree goes stale when the tree is
 # re-prepared). A patch must either reverse cleanly (already applied) or apply
 # forward cleanly; anything else stops the build. `-N -f` keeps Apple's patch
-# from guessing "reversed?" and silently undoing a half-applied patch.
+# from guessing "reversed?" and silently undoing a half-applied patch. `-F0`
+# allows no fuzz, so a hunk whose context changed upstream fails instead of
+# landing in the wrong place. Ctrl-C is ignored while a patch is written.
 while IFS= read -r p || [[ -n "$p" ]]; do
   p="${p#"${p%%[![:space:]]*}"}"   # trim leading whitespace
   [[ -z "$p" || "$p" == \#* ]] && continue
   f="$ROOT/patches/$p"
   [[ -f "$f" ]] || die "patch listed in patches/series not found: $p"
-  if (cd "$SRC" && patch -p1 -R -f -s --dry-run < "$f" >/dev/null 2>&1); then
+  if (cd "$SRC" && patch -p1 -F0 -R -f -s --dry-run < "$f" >/dev/null 2>&1); then
     say "already in tree: $p"
-  elif (cd "$SRC" && patch -p1 -N -f -s --dry-run < "$f" >/dev/null 2>&1); then
+  elif (cd "$SRC" && patch -p1 -F0 -N -f -s --dry-run < "$f" >/dev/null 2>&1); then
     say "applying: $p"
-    (cd "$SRC" && patch -p1 -N -f -s -V none < "$f") || die "patch failed while applying: $p"
+    (trap '' INT; cd "$SRC" && patch -p1 -F0 -N -f -s -V none < "$f") || die "patch failed while applying: $p"
   else
     die "patch neither applied nor applicable (tree is half-patched or upstream changed): $p"
   fi
@@ -75,11 +77,18 @@ NINJA_MATCH="ninja -j $JOBS -C out/Default chrome chromedriver"
 command -v memory_pressure >/dev/null || die "memory_pressure not found; refusing to compile without the memory guard"
 
 guard() {
-  local h1=100 h2=100 h3=100 h4=100 h5=100 f drop
+  local h1="" h2="" h3="" h4="" h5="" f drop
   while pgrep -f "$NINJA_MATCH" >/dev/null; do
     f="$(memory_pressure 2>/dev/null | awk -F': ' '/free percentage/ {print $2}')"
     f="${f%%[!0-9]*}"                # integer part only
-    [[ -z "$f" ]] && f=100
+    if [[ -z "$f" ]]; then
+      printf '==> memory guard: memory_pressure gave no reading; stopping the compile\n' | tee -a "$LOG" >&2
+      pkill -INT -f "$NINJA_MATCH" || true
+      return
+    fi
+    # Start the history at the first reading, so a machine that is already
+    # below 50% free does not look like a sudden drop.
+    [[ -z "$h5" ]] && { h1=$f; h2=$f; h3=$f; h4=$f; h5=$f; }
     drop=$((h5 - f))
     if (( f < 20 )) || { (( drop >= 12 )) && (( f < 50 )); }; then
       printf '==> memory guard: %s%% free (fell %s points in 5 s); stopping the compile\n' "$f" "$drop" | tee -a "$LOG" >&2
