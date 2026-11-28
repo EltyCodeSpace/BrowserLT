@@ -1,0 +1,42 @@
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+#
+# Built-in request blocking. Without Safe Browsing (safe_browsing_mode=0) no page
+# activation throttle exists, so activate the subresource filter in enforcing mode on every
+# root-frame navigation unless the site's Ads content setting allows ads, and show no
+# "ads blocked" UI. Blocks nothing until a ruleset is present (none is shipped yet).
+# Verified by tests/adblock/proof_macos.py on 2026-11-28.
+--- a/components/subresource_filter/content/browser/content_subresource_filter_throttle_manager.cc
++++ b/components/subresource_filter/content/browser/content_subresource_filter_throttle_manager.cc
+@@ -675,6 +675,20 @@
+   if (IsInSubresourceFilterRoot(&navigation_handle)) {
+     auto throttle = ActivationStateComputingNavigationThrottle::CreateForRoot(
+         registry, kSafeBrowsingRulesetConfig.uma_tag);
++    // BrowserLT: without Safe Browsing there is no page activation throttle,
++    // so enforce on every page unless the site's Ads setting allows ads.
++    if (!database_manager_) {
++      ActivationDecision decision = ActivationDecision::ACTIVATED;
++      mojom::ActivationState enforce_state;
++      enforce_state.activation_level =
++          profile_interaction_manager_->OnPageActivationComputed(
++              &navigation_handle, mojom::ActivationLevel::kEnabled, &decision);
++      if (enforce_state.activation_level == mojom::ActivationLevel::kEnabled) {
++        throttle->NotifyPageActivationWithRuleset(EnsureRulesetHandle(),
++                                                  enforce_state);
++        return throttle;
++      }
++    }
+     if (base::FeatureList::IsEnabled(kAdTagging)) {
+       mojom::ActivationState ad_tagging_state;
+       ad_tagging_state.activation_level = mojom::ActivationLevel::kDryRun;
+@@ -733,6 +747,11 @@
+   CHECK(page_);
+   CHECK_EQ(&GetSubresourceFilterRootPage(frame_host), page_);
+ 
++  // BrowserLT: no "ads blocked" UI for the always-on filter.
++  if (!database_manager_) {
++    return;
++  }
++
+   if (current_committed_load_has_notified_disallowed_load_) {
+     return;
+   }

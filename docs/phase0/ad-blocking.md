@@ -144,3 +144,89 @@ Stage 1 needs no patch. It only proves that a local list loads and gets indexed.
 - Whether `ruleset_converter` builds cleanly in this ungoogled tree (it is a standalone target, not part of `chrome`).
 - For B: whether a component extension with DNR is allowed and loaded in ungoogled, and how Web Store updates behave. Not investigated.
 - Line counts for both patches are estimates. No patch was written.
+
+## Activation patch (experimental)
+
+**NOT yet built or tested.** Written by reading code only. File: `patches/browserlt/experimental/0007-subresource-filter-always-on.patch` (not in `patches/series`). The edited file is left in place in `SRC`.
+
+### Mechanism
+
+The patch changes one existing file: `components/subresource_filter/content/browser/content_subresource_filter_throttle_manager.cc`. It adds no new files, prefs or UI.
+
+1. In `MaybeCreateActivationStateComputingThrottle`, root-frame branch, when `database_manager_` is null (always true in this build):
+   - It asks the existing delegate `ProfileInteractionManager::OnPageActivationComputed(handle, kEnabled, &decision)` (`profile_interaction_manager.h:68-71`, `.cc:96-129`). That call returns `kDisabled` when the site's Ads content setting is "Allow".
+   - If the result is `kEnabled`, it passes that state to the root throttle with `NotifyPageActivationWithRuleset(EnsureRulesetHandle(), state)` (`activation_state_computing_navigation_throttle.cc:63-73`) and returns.
+   - Otherwise it falls through to the existing ad-tagging dry run, which blocks nothing.
+   - This is the same call the ad-tagging code already makes at this point with `kDryRun` (`content_subresource_filter_throttle_manager.cc:676-682` before the patch). So no new class is needed.
+2. In `MaybeShowNotification(RenderFrameHost*)`, return early when `database_manager_` is null. That suppresses the desktop "ads blocked" omnibox icon (`profile_interaction_manager.cc:131-170`). It also stops the per-site "UI shown" metadata write (`OnDidShowUI`).
+
+Why this and not a new throttle: it reuses the existing hook, the existing allowlist logic and the existing ruleset plumbing, in about 20 lines.
+
+Known limits:
+
+- The allowlist check uses the URL at navigation start, not the URL after redirects. A cross-site redirect is checked against the first site.
+- Activation is not limited to http/https. Like the upstream `all_sites` preset, it applies to every root-frame navigation (file:// included). `OnPageActivationComputed` writes site metadata only for http/https (`profile_interaction_manager.cc:112-118`).
+- Side effect: `OnPageActivationComputed` stores `ADS_DATA` metadata ("activated") for every http/https site visited. That entry expires after 7 days (`subresource_filter_content_settings_manager.h:125`, `.cc:176-207`). It is what makes the page-info Ads row appear (`page_info.cc:1449-1457`), which is the user's per-site off switch. It is also a 7-day per-site record in the profile.
+- Ads interventions (`AdsInterventionManager::ShouldActivate`) are still consulted. They only matter if an intervention was recorded.
+- Pages whose Ads setting is "Allow" fall back to the ad-tagging dry run, not to "fully off" as upstream does.
+
+### Proof recipe (not run)
+
+1. Build the tool and browser (in `SRC`, with the usual `PATH`/`SDKROOT`): `ninja -j 12 -C out/Default chrome chromedriver ruleset_converter`. The `ruleset_converter` target is `components/subresource_filter/tools/BUILD.gn:67`. It is not `testonly`, but it only exists when `use_blink` is true (`:45`). The group `subresource_filter_tools` is `testonly` (`:76-78`). Output: `out/Default/ruleset_converter`.
+2. Make the list and convert it:
+
+   ```
+   printf '[Adblock Plus 2.0]\n! BrowserLT proof list\n||example.org^\n' > /tmp/blt-test.txt
+   out/Default/ruleset_converter --input_format=filter-list --output_format=unindexed-ruleset --input_files=/tmp/blt-test.txt --output_file="/tmp/Filtering Rules"
+   ```
+
+3. Install it. Option (b) is preferred because the bundle stays untouched. There is no command-line switch for a ruleset path (no `HasSwitch` in the component). The component user dir is the user data dir (`chrome/app/chrome_main_delegate.cc:1589-1590`).
+
+   ```
+   UDD=/tmp/blt-udd
+   D="$UDD/Subresource Filter/Unindexed Rules/9.99.0"
+   mkdir -p "$D" && cp "/tmp/Filtering Rules" "$D/" && : > "$D/LICENSE"
+   printf '{"manifest_version": 2, "name": "Subresource Filter Rules", "version": "9.99.0", "ruleset_format": 1}\n' > "$D/manifest.json"
+   ```
+
+   Option (a), the bundle: put the same three files, with no version folder, in `build/BrowserLT.app/Contents/Frameworks/BrowserLT Framework.framework/Versions/157.0.8103.78/Libraries/Subresource Filter/Unindexed Rules/`. That path comes from `chrome_paths.cc:106-114` and `chrome_paths_mac.mm:157-163`. Then re-sign: `codesign --force --deep --sign - build/BrowserLT.app`.
+4. Serve a test page locally with no outbound traffic:
+
+   ```
+   mkdir -p /tmp/blt-www && cd /tmp/blt-www && printf 'GIF89a\x01\x00\x01\x00\x00\x00\x00;' > x.gif
+   printf '<img id=a src="http://example.org:8000/x.gif" onload="window.a=1" onerror="window.a=0"><img id=b src="http://example.com:8000/x.gif" onload="window.b=1" onerror="window.b=0">' > t.html
+   python3 -m http.server 8000
+   ```
+
+   Start chromedriver with `out/Default/chromedriver --port=9515`. Create a session whose `goog:chromeOptions` has `binary` = `build/BrowserLT.app/Contents/MacOS/BrowserLT`, and `args` = `--user-data-dir=/tmp/blt-udd`, `--host-resolver-rules=MAP example.org 127.0.0.1, MAP example.com 127.0.0.1`, `--use-mock-keychain`. Do not pass `--disable-component-update`: it skips component registration (`chrome_browser_main.cc:1958-1961`). Wait about 10 s on the first run for indexing. Then navigate to `http://localhost:8000/t.html` and run `return [window.a, window.b]`.
+   - Expected with the patch: `[0, 1]` (example.org blocked, example.com loaded).
+   - The python log should show no request for the example.org image.
+   - Without the patch, or with Ads set to Allow for `localhost`: `[1, 1]`.
+5. Ruleset loaded check:
+   - `/tmp/blt-udd/Subresource Filter/Indexed Rules/38/9.99.0/Ruleset Data` exists (`ruleset_service.cc:109-120`, `indexed_ruleset.cc:85`).
+   - `/tmp/blt-udd/Local State` contains `subresource_filter.ruleset_version.content` = `9.99.0` (`ruleset_version.cc:24`).
+   - `chrome://subresource-filter-internals` only shows page settings, not the version.
+6. Missing ruleset: pages should load normally with nothing blocked. The stock build already runs the same root-throttle path in dry-run mode on every page with no ruleset (ad tagging). With no ruleset file, the activation check does not block. The root throttle explicitly proceeds instead of deferring when the ruleset handle is gone (`activation_state_computing_navigation_throttle.cc:113-120`). That this yields "no filtering" rather than an error is expected, not verified.
+
+## Proof run (2026-11-28)
+
+The activation patch was built and tested the same night. It is now `patches/browserlt/0007-subresource-filter-always-on.patch` and is listed in `patches/series`.
+
+`tests/adblock/proof_macos.py` converts a three-line list that blocks `||example.org^` with the in-tree `ruleset_converter`, places it in a fresh profile under `Subresource Filter/Unindexed Rules/9.99.0/`, and loads a local page with one image from `example.org` and one from `example.com` (both mapped to this machine).
+
+| Build | example.org image | example.com image | Result |
+|---|---|---|---|
+| With patch 0007 | not loaded | loaded | blocked as intended |
+| Without it (control) | loaded | loaded | nothing blocked |
+
+In both builds the browser indexed the ruleset (`Indexed Rules/38/9.99.0/Ruleset Data`), so the difference is the activation patch alone.
+
+A 150-second idle phone-home run on the patched build still passes: no requests, no sockets.
+
+Still open:
+
+- No block list is shipped. Without a ruleset the patch blocks nothing. EasyList's licence terms are only partly verified (see `licences.md`), so bundling it waits for that.
+- Not tested with a full-size list: load time, ruleset size and memory are unknown.
+- The bundled-ruleset location inside the app was not tried; only the profile location.
+- Blocking is network-only. Page elements are not hidden.
+- Every visited site gets a site-data record for the Ads setting; private-window behaviour was not checked.
