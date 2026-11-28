@@ -42,17 +42,21 @@ cleanup() {
 trap cleanup EXIT
 
 # --use-mock-keychain: a fresh profile otherwise blocks on a keychain prompt.
+# --net-log-duration: the browser only writes its log to disk lazily and does
+# not flush it when killed; this makes it close and flush the log itself after
+# the test period, so the log is complete.
 "$exe" --use-mock-keychain --user-data-dir="$work/profile" --no-first-run \
-  --log-net-log="$work/netlog.json" "$@" >/dev/null 2>&1 &
+  --log-net-log="$work/netlog.json" --net-log-duration="$seconds" "$@" >/dev/null 2>&1 &
 
 sleep 3
 pgrep -f "$app/Contents/" >/dev/null || { echo "run-macos: the browser did not start" >&2; exit 2; }
 
-end=$((SECONDS + seconds))
+end=$((SECONDS + seconds + 8))   # a few seconds past the log's own end
 : > "$work/sockets.txt"
 while (( SECONDS < end )); do
   for pid in $(pgrep -f "$app/Contents/" || true); do
-    lsof -nP -a -p "$pid" -i 2>/dev/null | awk 'NR>1 {print $1, $8, $9, $10}'
+    # lsof exits 1 when a process has no sockets, which is the normal case.
+    { lsof -nP -a -p "$pid" -i 2>/dev/null || true; } | awk 'NR>1 {print $1, $8, $9, $10}'
   done >> "$work/sockets.txt"
   sleep 2
 done
