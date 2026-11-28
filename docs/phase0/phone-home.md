@@ -27,10 +27,21 @@ The complete log of a short run shows 14 events, all internal start-up bookkeepi
 
 A 25-second run with `https://example.com` on the command line listed `https://example.com/` and `https://example.com/s.js` in the log and an established TCP connection to port 443 in the socket samples, and the script exited 1. So both halves of the test see traffic when it happens.
 
+## Runs on the build with the blocking engine (patch 0007)
+
+Run 3 was on the build before patch 0007. Two more runs on `build/BrowserLT-v1-adblock.app` (patches 0001-0007, the same binary as `build/BrowserLT.app`), 2026-11-28:
+
+| Run | Start page | Length | Result |
+|---|---|---|---|
+| 4 | new-tab page | 600 s | PASS: 0 requests, 0 sockets |
+| 5 | `chrome://settings/` (passed on the command line) | 90 s | PASS: 0 requests, 0 sockets |
+
+Run 5 starts on the settings page instead of opening and closing it from the menu. That the page rendered was not seen (no screenshot); the browser opens a URL given on the command line, so this is the expected behaviour, not a checked one.
+
 ## What this does and does not show
 
 - It covers an idle browser with a fresh profile and the new-tab page open, with no extensions.
-- It does **not** cover opening and closing the settings page, which the design's test includes. Driving the UI needs a macOS permission prompt answered by a person.
+- It does **not** cover opening and closing the settings page from the menu, which the design's test includes. Run 5 covers starting on it. Driving the UI needs a macOS permission prompt answered by a person.
 - It does not cover a browser that is being used: features that only talk to the network when triggered (extension install or update, spell-check download, search suggestions, translate) are not exercised.
 - No packet capture was run (it needs `sudo`). The `lsof` sampling is the independent check instead. A connection shorter than about 2 seconds could be missed by the sampling, but it would still be in the network log.
 - The project has no update check yet, so "zero other than the update check" is simply zero for now.
