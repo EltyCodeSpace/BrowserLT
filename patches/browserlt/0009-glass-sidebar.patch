@@ -1,0 +1,439 @@
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+#
+# Glass sidebar on by default, tinted in the Space colour (plan 1b Task 2).
+# New files in chrome/browser/browserlt/:
+#  - sidebar_style.{h,cc}: browserlt::SidebarStyle and GetSidebarStyle(glass_available,
+#    dark_mode, space_color), plus the mockup's numbers as constants. Tint = the Space
+#    colour at alpha 0.10 (light) / 0.16 (dark); the same tint with and without glass.
+#    Default Space colour #2A6FDB until Spaces pass their own (Task 4). Own leaf
+#    target :sidebar_style (Skia only).
+#  - sidebar_paint.{h,cc}: PaintSidebarTint(), target :sidebar_paint.
+#  - sidebar_style_unittest.cc: GlassAvailableIsTranslucent,
+#    NoGlassFallsBackToOpaqueSameTint, DarkModeUsesStrongerTint, SpaceColourBecomesTint.
+#    Hosted by reading_mode_metrics_unittests
+#    (//chrome/services/reading_mode_metrics), the smallest test binary in //chrome
+#    that builds in this tree (765 build steps from a tree with chrome built; unit_tests
+#    is far larger; skia_unittests, base_unittests and chrome_app_unittests need test
+#    data this tree does not have). Run:
+#      ninja -C out/Default reading_mode_metrics_unittests
+#      out/Default/reading_mode_metrics_unittests --gtest_filter='SidebarStyleTest.*'
+# Hooks in Chromium files:
+#  - ui/base/ui_base_features.cc: kGlassFrame is FEATURE_ENABLED_BY_DEFAULT. It still
+#    needs macOS 26 or later (IsGlassFrameEnabled()), and a window is only drawn in
+#    glass while the local-state pref glass_frame.enabled is true (default true on
+#    Apple Silicon, false on Intel), battery saver is off, it is not in fullscreen,
+#    has no extension theme, and no other window has glass (GlassFrameService,
+#    kMaxGlassWindows = 1). Every other window gets the opaque fallback below.
+#  - vertical_tab_strip_region_view.{h,cc}: new override OnPaintBackground() paints
+#    the tint over the sidebar's own background. In a glass window that background is
+#    fully transparent (browser_view_tabbed_layout_impl.cc sets its opacity to 0), so
+#    the tint lies over the system glass; without glass, and in fullscreen, it lies
+#    over the opaque frame colour. That is the fallback for macOS before 26.
+#    glass_available is read from the background itself (primary colour not opaque).
+#    Dark mode is read from the toolbar colour, as shadow_frame_view.cc does.
+#  - chrome/browser/ui/layout_constants.cc: kVerticalTabHeight 30 -> 34 and
+#    kVerticalTabCornerRadius (8, unchanged) now come from sidebar_style.h.
+#  - three BUILD.gn deps (layout_constants, vertical_tab_strip_region_view, and the
+#    test host).
+# Not done, listed so nobody assumes it:
+#  - Sidebar corner radius 12 (kSidebarCornerRadius, SidebarStyle::corner_radius) is
+#    defined but not used for drawing. The sidebar's corners are the window's own
+#    corners plus pieces that take their radius from three other places
+#    (kToolbarCornerRadius = 8, shared with the toolbar; ShapeContextTokens::
+#    kContentSeparatorRadius for the two floating corners; the content area's corner
+#    follows those). Changing them together is a larger patch.
+#  - Pinned tabs keep Chromium's height (kVerticalTabPinnedHeight = 32), so a pinned
+#    row is 2 px lower than a normal row (34).
+#  - The tint is also drawn over a custom theme's frame image.
+#  - The tint fills the sidebar's whole background outline. Chromium's own background
+#    paint also clips away "cut-outs" (CustomCornersBackground::Paint, cutout_paths_:
+#    the small floating corner pieces where the sidebar meets the toolbar and the
+#    content area). The tint does not, so in a glass window a few pixels of tint may
+#    show inside those corners. The cut-out paths are private to that class; clipping
+#    to them needs an accessor there.
+#  - SidebarStyle::translucent is filled in but nothing draws from it: whether the
+#    sidebar is see-through is decided by Chromium's own background.
+#  - Text and icon colours are Chromium's; nothing here checks that they are readable
+#    over the tint.
+# Verified on 2026-11-28, macOS 27.2.1, Apple Silicon:
+#  - The four unit tests failed against a stub GetSidebarStyle() and pass now.
+#  - Fresh profile, started through chromedriver: the browser stays up 32 s with two
+#    tabs, no crash dump; chrome://settings reports showGlassEffectEnabled = true
+#    (false with --disable-features=GlassFrame), which is IsGlassFrameEnabled().
+#  - tests/adblock/proof_macos.py plain mode exit 0; tests/phone_home/run-macos.sh 600 s PASS.
+# Not verified: what the window looks like (translucency, the tint, tab height,
+# readability in light and dark mode). Nobody but the owner can see the window; this
+# is the owner check of plan 1b Task 2 Step 5. The numbers may change after it.
+--- a/chrome/browser/browserlt/BUILD.gn
++++ b/chrome/browser/browserlt/BUILD.gn
+@@ -15,3 +15,40 @@
+     "//components/prefs",
+   ]
+ }
++
++# The look of the sidebar (vertical tab strip). Its own leaf target, depending
++# on Skia only, so //chrome/browser/ui:layout_constants can depend on it.
++source_set("sidebar_style") {
++  sources = [
++    "sidebar_style.cc",
++    "sidebar_style.h",
++  ]
++  public_deps = [ "//skia" ]
++}
++
++# Draws the sidebar tint. Separate from sidebar_style because it needs the
++# painting libraries.
++source_set("sidebar_paint") {
++  sources = [
++    "sidebar_paint.cc",
++    "sidebar_paint.h",
++  ]
++  public_deps = [ ":sidebar_style" ]
++  deps = [
++    "//cc/paint",
++    "//skia",
++    "//ui/gfx",
++  ]
++}
++
++# Hosted by //chrome/services/reading_mode_metrics:reading_mode_metrics_unittests,
++# the smallest test binary in //chrome that builds in this tree.
++source_set("sidebar_style_unittests") {
++  testonly = true
++  sources = [ "sidebar_style_unittest.cc" ]
++  deps = [
++    ":sidebar_style",
++    "//skia",
++    "//testing/gtest",
++  ]
++}
+--- /dev/null
++++ b/chrome/browser/browserlt/sidebar_paint.cc
+@@ -0,0 +1,26 @@
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this
++// file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++#include "chrome/browser/browserlt/sidebar_paint.h"
++
++#include "cc/paint/paint_flags.h"
++#include "chrome/browser/browserlt/sidebar_style.h"
++#include "third_party/skia/include/core/SkColor.h"
++#include "third_party/skia/include/core/SkPath.h"
++#include "ui/gfx/canvas.h"
++
++namespace browserlt {
++
++void PaintSidebarTint(gfx::Canvas* canvas,
++                      const SkPath& path,
++                      const SidebarStyle& style) {
++  cc::PaintFlags flags;
++  flags.setAntiAlias(true);
++  flags.setStyle(cc::PaintFlags::kFill_Style);
++  flags.setColor(SkColorSetA(
++      style.tint, static_cast<U8CPU>(style.tint_alpha * 255.0f + 0.5f)));
++  canvas->DrawPath(path, flags);
++}
++
++}  // namespace browserlt
+--- /dev/null
++++ b/chrome/browser/browserlt/sidebar_paint.h
+@@ -0,0 +1,29 @@
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this
++// file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++#ifndef CHROME_BROWSER_BROWSERLT_SIDEBAR_PAINT_H_
++#define CHROME_BROWSER_BROWSERLT_SIDEBAR_PAINT_H_
++
++class SkPath;
++
++namespace gfx {
++class Canvas;
++}  // namespace gfx
++
++namespace browserlt {
++
++struct SidebarStyle;
++
++// Fills `path` (the outline of the sidebar's background, in the coordinates
++// of the view being painted) with the tint of `style`. Called after the
++// sidebar has painted its own background: nothing in a glass window, the
++// window colour otherwise. So the tint ends up over the glass or over the
++// window colour.
++void PaintSidebarTint(gfx::Canvas* canvas,
++                      const SkPath& path,
++                      const SidebarStyle& style);
++
++}  // namespace browserlt
++
++#endif  // CHROME_BROWSER_BROWSERLT_SIDEBAR_PAINT_H_
+--- /dev/null
++++ b/chrome/browser/browserlt/sidebar_style.cc
+@@ -0,0 +1,24 @@
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this
++// file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++#include "chrome/browser/browserlt/sidebar_style.h"
++
++namespace browserlt {
++
++SidebarStyle GetSidebarStyle(bool glass_available,
++                             bool dark_mode,
++                             SkColor space_color) {
++  return {
++      .translucent = glass_available,
++      // Without glass the same tint is drawn, over the window colour instead
++      // of over the blur, so the sidebar keeps its colours.
++      .tint = SkColorSetA(space_color, SK_AlphaOPAQUE),
++      .tint_alpha = dark_mode ? kSidebarTintAlphaDark : kSidebarTintAlphaLight,
++      .corner_radius = kSidebarCornerRadius,
++      .tab_height = kSidebarTabHeight,
++      .tab_corner_radius = kSidebarTabCornerRadius,
++  };
++}
++
++}  // namespace browserlt
+--- /dev/null
++++ b/chrome/browser/browserlt/sidebar_style.h
+@@ -0,0 +1,50 @@
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this
++// file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++#ifndef CHROME_BROWSER_BROWSERLT_SIDEBAR_STYLE_H_
++#define CHROME_BROWSER_BROWSERLT_SIDEBAR_STYLE_H_
++
++#include "third_party/skia/include/core/SkColor.h"
++
++namespace browserlt {
++
++// The numbers of the approved sidebar mockup. They are constants so that
++// layout code can use one of them without asking for a whole style.
++inline constexpr float kSidebarTintAlphaLight = 0.10f;
++inline constexpr float kSidebarTintAlphaDark = 0.16f;
++inline constexpr int kSidebarCornerRadius = 12;
++inline constexpr int kSidebarTabHeight = 34;
++inline constexpr int kSidebarTabCornerRadius = 8;
++
++// The colour of a Space that has none of its own yet (#2A6FDB). Spaces pass
++// their own colour from plan 1b Task 4 on.
++inline constexpr SkColor kDefaultSpaceColor = SkColorSetRGB(0x2A, 0x6F, 0xDB);
++
++// How the sidebar (the vertical tab strip) is drawn.
++struct SidebarStyle {
++  // True: the sidebar is see-through and the tint is drawn over the system's
++  // glass. False: the tint is drawn over the opaque window colour.
++  bool translucent;
++  // The colour laid over the sidebar, without its alpha.
++  SkColor tint;
++  // The opacity of `tint`, 0 to 1.
++  float tint_alpha;
++  // Corner radius of the sidebar itself.
++  int corner_radius;
++  // Height of one tab row.
++  int tab_height;
++  // Corner radius of a tab's background.
++  int tab_corner_radius;
++};
++
++// `glass_available`: the window is drawn in the glass style (macOS 26 or
++// later, glass not switched off). `dark_mode`: the window uses dark colours.
++// `space_color`: the colour of the active Space; its alpha is ignored.
++SidebarStyle GetSidebarStyle(bool glass_available,
++                             bool dark_mode,
++                             SkColor space_color);
++
++}  // namespace browserlt
++
++#endif  // CHROME_BROWSER_BROWSERLT_SIDEBAR_STYLE_H_
+--- /dev/null
++++ b/chrome/browser/browserlt/sidebar_style_unittest.cc
+@@ -0,0 +1,69 @@
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this
++// file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++#include "chrome/browser/browserlt/sidebar_style.h"
++
++#include "testing/gtest/include/gtest/gtest.h"
++#include "third_party/skia/include/core/SkColor.h"
++
++namespace browserlt {
++namespace {
++
++constexpr SkColor kGreen = SkColorSetRGB(0x1E, 0x8E, 0x3E);
++
++TEST(SidebarStyleTest, GlassAvailableIsTranslucent) {
++  const SidebarStyle style = GetSidebarStyle(/*glass_available=*/true,
++                                             /*dark_mode=*/false,
++                                             kDefaultSpaceColor);
++  EXPECT_TRUE(style.translucent);
++  EXPECT_FLOAT_EQ(0.10f, style.tint_alpha);
++  EXPECT_EQ(12, style.corner_radius);
++  EXPECT_EQ(34, style.tab_height);
++  EXPECT_EQ(8, style.tab_corner_radius);
++}
++
++// macOS before 26, or glass switched off: no see-through sidebar, but the
++// same tint, so the sidebar keeps the same colours.
++TEST(SidebarStyleTest, NoGlassFallsBackToOpaqueSameTint) {
++  for (const bool dark_mode : {false, true}) {
++    const SidebarStyle glass =
++        GetSidebarStyle(/*glass_available=*/true, dark_mode, kGreen);
++    const SidebarStyle opaque =
++        GetSidebarStyle(/*glass_available=*/false, dark_mode, kGreen);
++    EXPECT_TRUE(glass.translucent);
++    EXPECT_FALSE(opaque.translucent);
++    EXPECT_EQ(glass.tint, opaque.tint);
++    EXPECT_FLOAT_EQ(glass.tint_alpha, opaque.tint_alpha);
++    EXPECT_GT(opaque.tint_alpha, 0.0f);
++    EXPECT_EQ(glass.corner_radius, opaque.corner_radius);
++    EXPECT_EQ(glass.tab_height, opaque.tab_height);
++    EXPECT_EQ(glass.tab_corner_radius, opaque.tab_corner_radius);
++  }
++}
++
++TEST(SidebarStyleTest, DarkModeUsesStrongerTint) {
++  for (const bool glass_available : {false, true}) {
++    const SidebarStyle light = GetSidebarStyle(
++        glass_available, /*dark_mode=*/false, kDefaultSpaceColor);
++    const SidebarStyle dark = GetSidebarStyle(
++        glass_available, /*dark_mode=*/true, kDefaultSpaceColor);
++    EXPECT_FLOAT_EQ(0.10f, light.tint_alpha);
++    EXPECT_FLOAT_EQ(0.16f, dark.tint_alpha);
++    EXPECT_EQ(light.tint, dark.tint);
++  }
++}
++
++TEST(SidebarStyleTest, SpaceColourBecomesTint) {
++  EXPECT_EQ(SkColorSetRGB(0x2A, 0x6F, 0xDB), kDefaultSpaceColor);
++  EXPECT_EQ(kDefaultSpaceColor,
++            GetSidebarStyle(true, false, kDefaultSpaceColor).tint);
++  EXPECT_EQ(kGreen, GetSidebarStyle(true, false, kGreen).tint);
++  EXPECT_EQ(kGreen, GetSidebarStyle(false, true, kGreen).tint);
++  // The alpha of the Space colour is not used: the style has its own.
++  EXPECT_EQ(kGreen,
++            GetSidebarStyle(true, false, SkColorSetA(kGreen, 0x40)).tint);
++}
++
++}  // namespace
++}  // namespace browserlt
+--- a/chrome/browser/ui/BUILD.gn
++++ b/chrome/browser/ui/BUILD.gn
+@@ -1714,6 +1714,7 @@
+ 
+   deps = [
+     "//base",
++    "//chrome/browser/browserlt:sidebar_style",
+     "//chrome/browser/ui:ui_features",
+     "//chrome/common:chrome_features",
+     "//components/omnibox/common",
+--- a/chrome/browser/ui/layout_constants.cc
++++ b/chrome/browser/ui/layout_constants.cc
+@@ -6,6 +6,7 @@
+ 
+ #include "base/notreached.h"
+ #include "build/build_config.h"
++#include "chrome/browser/browserlt/sidebar_style.h"
+ #include "chrome/browser/ui/tabs/features.h"
+ #include "chrome/browser/ui/ui_features.h"
+ #include "components/omnibox/common/omnibox_features.h"
+@@ -157,10 +158,12 @@
+       return 20;
+     case LayoutConstant::kMainBackgroundRegionCornerRadius:
+     case LayoutConstant::kToolbarCornerRadius:
+-    case LayoutConstant::kVerticalTabCornerRadius:
+       return 8;
++    // BrowserLT: the tab shape of the sidebar mockup (Chromium: 8 and 30).
++    case LayoutConstant::kVerticalTabCornerRadius:
++      return browserlt::kSidebarTabCornerRadius;
+     case LayoutConstant::kVerticalTabHeight:
+-      return 30;
++      return browserlt::kSidebarTabHeight;
+     case LayoutConstant::kVerticalTabPinnedHeight:
+       return 32;
+     case LayoutConstant::kVerticalTabMinWidth:
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -564,6 +564,7 @@
+     ":safe_invoke",
+     ":shadow",
+     "//chrome/app:generated_resources",
++    "//chrome/browser/browserlt:sidebar_paint",
+     "//chrome/browser/ui:browser_actions",
+     "//chrome/browser/ui:browser_element_identifiers",
+     "//chrome/browser/ui:layout_constants",
+--- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
++++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
+@@ -17,6 +17,8 @@
+ #include "base/metrics/user_metrics_action.h"
+ #include "base/numerics/safe_conversions.h"
+ #include "base/time/time.h"
++#include "chrome/browser/browserlt/sidebar_paint.h"
++#include "chrome/browser/browserlt/sidebar_style.h"
+ #include "chrome/browser/ui/actions/chrome_action_id.h"
+ #include "chrome/browser/ui/animation/browser_animation_controller.h"
+ #include "chrome/browser/ui/animation/browser_animation_types.h"
+@@ -67,6 +69,7 @@
+ #include "ui/compositor/layer.h"
+ #include "ui/display/screen.h"
+ #include "ui/events/event.h"
++#include "ui/gfx/color_utils.h"
+ #include "ui/gfx/geometry/point.h"
+ #include "ui/views/controls/button/label_button.h"
+ #include "ui/views/controls/focus_ring.h"
+@@ -503,6 +506,19 @@
+   if (drop_arrow()) {
+     drop_arrow()->SetIndex(drop_arrow()->index());
+   }
++}
++
++// BrowserLT: the sidebar tint. The background has just painted nothing (glass
++// window) or the frame colour (no glass, or fullscreen); the tint goes on top.
++void VerticalTabStripRegionView::OnPaintBackground(gfx::Canvas* canvas) {
++  views::View::OnPaintBackground(canvas);
++  const auto* const bg = background()->AsA<CustomCornersBackground>();
++  browserlt::PaintSidebarTint(
++      canvas, bg->GetBackgroundPath(),
++      browserlt::GetSidebarStyle(
++          /*glass_available=*/!bg->primary_color().is_opaque(),
++          color_utils::IsDark(GetColorProvider()->GetColor(kColorToolbar)),
++          browserlt::kDefaultSpaceColor));
+ }
+ 
+ views::View* VerticalTabStripRegionView::GetDefaultFocusableChild() {
+--- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h
++++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h
+@@ -102,6 +102,7 @@
+   void AddedToWidget() override;
+   void RemovedFromWidget() override;
+   void Layout(PassKey) override;
++  void OnPaintBackground(gfx::Canvas* canvas) override;
+   views::View* GetDefaultFocusableChild() override;
+   gfx::Size GetMinimumSize() const override;
+   gfx::Size CalculatePreferredSize(
+--- a/chrome/services/reading_mode_metrics/BUILD.gn
++++ b/chrome/services/reading_mode_metrics/BUILD.gn
+@@ -35,6 +35,7 @@
+     ":reading_mode_metrics_rust",
+     "//base",
+     "//base/test:run_all_unittests",
++    "//chrome/browser/browserlt:sidebar_style_unittests",
+     "//base/test:test_support",
+     "//testing/gmock",
+     "//testing/gtest",
+--- a/ui/base/ui_base_features.cc
++++ b/ui/base/ui_base_features.cc
+@@ -518,7 +518,9 @@
+ 
+ BASE_FEATURE(kDesktopGlowUp, base::FEATURE_DISABLED_BY_DEFAULT);
+ 
+-BASE_FEATURE(kGlassFrame, base::FEATURE_DISABLED_BY_DEFAULT);
++// BrowserLT: the glass window style is on by default (macOS 26 and later,
++// see IsGlassFrameEnabled() below).
++BASE_FEATURE(kGlassFrame, base::FEATURE_ENABLED_BY_DEFAULT);
+ BASE_FEATURE_PARAM(bool, kGlassExpandOnHoverEnabled, &kGlassFrame, true);
+ BASE_FEATURE_PARAM(bool, kGlassFrameEnabledByDefault, &kGlassFrame, true);
+ 
