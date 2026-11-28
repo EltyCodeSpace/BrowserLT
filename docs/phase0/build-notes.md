@@ -19,9 +19,9 @@ Why this tag: `origin/HEAD` points to `origin/master`, and `git describe --tags 
 
 ## Status
 
-APP_PATH=third_party/ungoogled-chromium-macos/build/src/out/Default/Chromium.app
+APP_PATH=build/BrowserLT.app
 
-Built on 2026-11-28 02:15 (unmodified upstream, Chromium 157.0.8103.78, arm64). A copy is kept at `build/Chromium-upstream.app` (git-ignored). See "Build record" at the end of this file for what it took.
+`build/BrowserLT.app` is the BrowserLT build (upstream plus `patches/series`), produced by `scripts/build-macos.sh` on 2026-11-28 02:44. The unmodified upstream build from 02:15 is kept at `build/Chromium-upstream.app`. Both are git-ignored. See "Build record" at the end of this file for what it took.
 
 Step 1 (full Xcode) is not done. Steps 7 to 9 (install, build, run) have not been started.
 
@@ -229,3 +229,36 @@ Disk: `third_party/ungoogled-chromium-macos/build` is 39 GB after the build. The
 ### A memory guard for builds
 
 During attempts 3 to 5 a small watcher sampled `memory_pressure` every second and was set to stop `ninja` if free memory fell below 20%, or fell 12 points within 5 seconds while under 50%. It never triggered. The build script should include this.
+
+## BrowserLT build (2026-11-28 02:39 to 02:44)
+
+`JOBS=16 scripts/build-macos.sh` on the tree left by the upstream build, with the five patches in `patches/series` in place.
+
+- Incremental compile: 1,445 steps in 5 minutes 19 seconds, exit code 0, no failed steps.
+- Branding file: `chrome/app/theme/chromium/BRANDING`. The app, framework and helper names all derive from it; no build file needed a patch.
+- Output: `out/Default/BrowserLT.app` (the old `out/Default/Chromium.app` stays behind and is stale), copied to `build/BrowserLT.app`.
+
+Checked on the running app with a fresh profile (driven through the built `chromedriver`, reading `chrome.settingsPrivate` on a settings page):
+
+| Check | Result |
+|---|---|
+| `BrowserLT --version` | `BrowserLT 157.0.8103.78` |
+| `CFBundleIdentifier` | `io.github.eltycodespace.BrowserLT` |
+| `CrProductDirName` in Info.plist | `BrowserLT` |
+| Helper apps | all named `BrowserLT Helper...` |
+| Settings help page title | "Settings – About BrowserLT" |
+| `vertical_tabs.enabled` | `true` (default) |
+| `performance_tuning.high_efficiency_mode.state` / `.aggressiveness` | `2` / `2` |
+| `browser.theme.user_color2` | `-13996069` (#2A6FDB), default |
+
+Not checked at runtime: that a background tab is really discarded after about 15 minutes; how the sidebar looks; the profile path on a launch without `--user-data-dir`.
+
+Notes for automated checks: headless `--dump-dom` cannot load `chrome://` pages, and `chrome://local-state` is disabled in this build. Screen capture and System Events prompts block when nobody is at the Mac.
+
+### What the patch review found
+
+- Memory Saver discards an ordinary idle background tab after about 15 minutes of awake time. Many tabs are protected and never discarded: the active tab of each window, pinned tabs, tabs playing audio, tabs with form edits, tabs with notification permission, tabs whose title or icon changes in the background (mail, chat), and tabs revisited more than 15 times.
+- The Memory Saver setting is browser-wide, not per profile.
+- Two of the five renamed strings (`IDS_ABOUT`, `IDS_SETTINGS_ABOUT_PROGRAM`) fall back to English in every language. About 700 other messages still say "Chromium".
+- "Reset to default" theme now returns to the blue accent. The "Default" option in Customize still gives the Chromium baseline.
+- Initial preferences are still read from a "Chromium" directory (`initial_prefs.mm:31`).
