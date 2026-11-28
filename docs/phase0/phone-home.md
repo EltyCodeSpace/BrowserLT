@@ -6,18 +6,26 @@ Date: 2026-11-28. Build under test: `build/BrowserLT.app` (Chromium 157.0.8103.7
 
 ## Result
 
-**Idle for 10 minutes with a fresh profile, BrowserLT made no network requests and held no network sockets.** Two runs, same result.
+**Idle for 10 minutes with a fresh profile, BrowserLT made no network requests and held no network sockets.**
 
-| Run | Method | Requests in the network log | Sockets seen from outside | How it ended |
+The authoritative run is run 3, made with `tests/phone_home/run-macos.sh build/BrowserLT.app 600`:
+
+| Run | Method | Requests in the network log | Sockets seen from outside | Verdict |
 |---|---|---|---|---|
-| 1 | Browser's network log (`--log-net-log`) | 0 | not sampled | killed |
-| 2 | Network log, plus `lsof -i` on every browser process every 2 seconds (300 samples) | 0 | 0 | quit cleanly on TERM |
+| 3 | Network log closed and flushed by the browser itself (`--net-log-duration`), plus `lsof -i` on every browser process every 2 seconds | 0 | 0 | PASS |
 
-Both logs contain the same 16 events, all internal start-up bookkeeping: cookie store opened, HTTP server properties initialised, certificate verifier created, a network-quality estimate, QUIC session pool marked. The last event is one minute after start (cookie store load). There is no DNS lookup, socket or URL request in either log.
+Two earlier runs agree but are weaker evidence:
+
+| Run | Method | Result | Weakness |
+|---|---|---|---|
+| 1 | Network log only, browser killed at the end | 0 requests | The browser writes its log to disk lazily and does not flush it when stopped, so events late in the run could be missing from the file. |
+| 2 | Network log plus `lsof` sampling (300 samples), clean quit | 0 requests, 0 sockets | Same log weakness; the `lsof` result is not affected by it. |
+
+The complete log of a short run shows 14 events, all internal start-up bookkeeping (cookie store opened, HTTP server properties initialised, certificate verifier created, a network-quality estimate, QUIC session pool marked). There is no DNS lookup, socket or URL request.
 
 ## Positive control
 
-A 25-second run with `https://example.com` on the command line listed `https://example.com/` and `https://example.com/s.js`, and the parser exited 1. So the test does see requests when they happen.
+A 25-second run with `https://example.com` on the command line listed `https://example.com/` and `https://example.com/s.js` in the log and an established TCP connection to port 443 in the socket samples, and the script exited 1. So both halves of the test see traffic when it happens.
 
 ## What this does and does not show
 
@@ -33,5 +41,7 @@ None found, so there is no list of switches or patches to apply at this stage. T
 
 ## Notes on the tooling
 
-- Chromium does not write the closing `]}` of the network log even on a clean quit in this build, so every log goes through the parser's repair path. That is normal, not a sign of lost data.
-- `tests/phone_home/run-macos.sh` packages the procedure of run 2. It refuses to run while the app is already running.
+- **The network log is written lazily.** A run of 130 seconds that was stopped with TERM left a file with only the header and no events. `--net-log-duration=<seconds>` makes the browser close and flush the log itself; the script passes it and waits a few seconds longer than that.
+- A log with no events is treated as an error by the parser, not as "zero requests". That is what exposed the problem above.
+- `lsof` exits with status 1 for a process that has no sockets. The script tolerates that.
+- The script refuses to run while the app is already running, always uses a fresh profile, and passes `--use-mock-keychain` so the first start does not block on a keychain prompt.
