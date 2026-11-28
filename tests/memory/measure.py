@@ -109,7 +109,15 @@ def main(argv=None):
     try:
         profile = tempfile.mkdtemp(prefix="browserlt-mem-")
         proc = subprocess.Popen(
-            [str(binary), f"--user-data-dir={profile}", "--no-first-run", *urls],
+            [
+                str(binary),
+                f"--user-data-dir={profile}",
+                "--no-first-run",
+                # Without this the first start blocks on a macOS keychain
+                # prompt ("... Safe Storage") that nobody is there to answer.
+                "--use-mock-keychain",
+                *urls,
+            ],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         time.sleep(args.idle)
         total_kb, count = sum_rss_kb(_ps(), bundle)
