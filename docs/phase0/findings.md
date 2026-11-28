@@ -59,7 +59,8 @@ Builds referred to below:
   `chrome://settings/`, 90 s: PASS (run 5). v2: 120 s PASS.
 - A review found that these runs counted URL requests only, not DNS lookups
   or bare connections, and that a browser crashing mid-run could still pass.
-  The script is fixed; the 10-minute run is to be repeated with it.
+  With the fixed script, 10 minutes idle on v2 with renamed strings: PASS,
+  no requests, DNS lookups, connections or sockets (run 6).
 - The positive control (start page https://example.com) fails as it should.
 - Not covered yet: opening and closing settings from the menu, and a packet
   capture (needs sudo). The design's gate asks for both.
@@ -136,8 +137,8 @@ What decides it:
 - The fork builds, and a BrowserLT rebuild takes five minutes. The patches
   are small: six so far; the largest, request blocking, adds 162 lines,
   most of them in its own new files.
-- An idle BrowserLT made no network requests and held no sockets in
-  10 minutes (to be repeated with the stricter script).
+- An idle BrowserLT made no network requests, DNS lookups or connections
+  in 10 minutes.
 - Sleeping tabs alone cut idle memory by 82% against the same engine with
   default settings.
 
