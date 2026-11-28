@@ -1,0 +1,176 @@
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+#
+# Extension update checks off by default (spec 6). New profile pref
+# browserlt.extensions.auto_update (bool, default false), registered in new files
+# chrome/browser/browserlt/browserlt_prefs.{h,cc} (own BUILD.gn, a leaf target).
+# Hooks in Chromium files: ExtensionUpdater::Start() skips its startup CheckSoon()
+# and the 5-hourly ScheduleNextCheck() (kDefaultUpdateFrequency) unless the pref is
+# true; browser_prefs.cc registers the pref; two BUILD.gn deps.
+# A change of the pref takes effect at the next start (Start() runs once per profile).
+# The updater stays initialised, enabled and alive, so the "Update" button in
+# chrome://extensions (developerPrivate.autoUpdate -> CheckNow(),
+# developer_private_functions.cc DeveloperPrivateAutoUpdateFunction::Run) still
+# starts a check, as before this patch.
+# On this base no extension update check reaches the network, with or without this
+# patch, automatic or manual: ungoogled's disable-webstore-urls.patch removed the
+# fetch loop in ExtensionDownloader::DoStartAllPending, and its block-requests.patch
+# makes update_client's UpdateCheckerImpl::CheckForUpdates return at once. So this
+# patch changes no traffic today; it stops the automatic checks from starting, so
+# nothing is sent if either cut is ever undone.
+# Not gated by this patch (code-read), all event-driven, none periodic:
+#  - CheckSoon() via ExtensionService::CheckForUpdatesSoon(): at startup when an
+#    extension needs reinstalling after corruption (extension_service.cc), on extension
+#    and theme sync (sync is off in this build); via UpdateCheckIfEnabled() when an
+#    installed extension imports a missing shared module. Each is a full check of
+#    every installed extension.
+#  - CheckNow() for external/policy installs (external_provider_manager.cc), policy
+#    minimum versions (extension_service.cc), and chrome.runtime.requestUpdateCheck(),
+#    which an installed extension can call itself (chrome_runtime_api_delegate.cc).
+# Verified by tests/extensions/update_check_macos.py on 2026-11-28 (update checks started,
+# from the browser log): without this patch 1 at startup (exit 1); with it 0 (exit 0);
+# with the pref seeded true 1 (exit 0); the manual call started 1 in both builds.
+# Update requests on the network: 0 in every run (the ungoogled cuts above).
+--- /dev/null
++++ b/chrome/browser/browserlt/BUILD.gn
+@@ -0,0 +1,17 @@
++# This Source Code Form is subject to the terms of the Mozilla Public
++# License, v. 2.0. If a copy of the MPL was not distributed with this
++# file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++# BrowserLT's own browser code. A leaf: it must not depend on
++# //chrome/browser targets, so any of them can depend on it.
++source_set("browserlt") {
++  sources = [
++    "browserlt_prefs.cc",
++    "browserlt_prefs.h",
++  ]
++  deps = [
++    "//base",
++    "//components/pref_registry",
++    "//components/prefs",
++  ]
++}
+--- /dev/null
++++ b/chrome/browser/browserlt/browserlt_prefs.cc
+@@ -0,0 +1,20 @@
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this
++// file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++#include "chrome/browser/browserlt/browserlt_prefs.h"
++
++#include "components/pref_registry/pref_registry_syncable.h"
++#include "components/prefs/pref_service.h"
++
++namespace browserlt {
++
++void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry) {
++  registry->RegisterBooleanPref(prefs::kExtensionsAutoUpdate, false);
++}
++
++bool ExtensionAutoUpdateEnabled(const PrefService* prefs) {
++  return prefs && prefs->GetBoolean(prefs::kExtensionsAutoUpdate);
++}
++
++}  // namespace browserlt
+--- /dev/null
++++ b/chrome/browser/browserlt/browserlt_prefs.h
+@@ -0,0 +1,38 @@
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this
++// file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++#ifndef CHROME_BROWSER_BROWSERLT_BROWSERLT_PREFS_H_
++#define CHROME_BROWSER_BROWSERLT_BROWSERLT_PREFS_H_
++
++class PrefService;
++
++namespace user_prefs {
++class PrefRegistrySyncable;
++}  // namespace user_prefs
++
++namespace browserlt {
++
++namespace prefs {
++
++// Whether installed extensions are checked for updates in the background
++// (at startup and every few hours). Off by default: those checks would contact
++// the extensions' update servers (the Chrome Web Store for most) without the
++// user asking. The "Update" button in chrome://extensions starts a check
++// either way.
++inline constexpr char kExtensionsAutoUpdate[] =
++    "browserlt.extensions.auto_update";
++
++}  // namespace prefs
++
++// Registers every BrowserLT profile pref. Called from
++// chrome/browser/prefs/browser_prefs.cc.
++void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry);
++
++// True when the user has opted in to background extension update checks.
++// `prefs` is the profile's PrefService.
++bool ExtensionAutoUpdateEnabled(const PrefService* prefs);
++
++}  // namespace browserlt
++
++#endif  // CHROME_BROWSER_BROWSERLT_BROWSERLT_PREFS_H_
+--- a/chrome/browser/extensions/BUILD.gn
++++ b/chrome/browser/extensions/BUILD.gn
+@@ -509,6 +509,7 @@
+     "//chrome/browser/apps:user_type_filter",
+     "//chrome/browser/bitmap_fetcher",
+     "//chrome/browser/bookmarks",
++    "//chrome/browser/browserlt",
+     "//chrome/browser/component_updater",
+     "//chrome/browser/content_settings:content_settings_factory",
+     "//chrome/browser/device_reauth",
+--- a/chrome/browser/extensions/updater/extension_updater.cc
++++ b/chrome/browser/extensions/updater/extension_updater.cc
+@@ -23,6 +23,7 @@
+ #include "base/strings/string_number_conversions.h"
+ #include "base/strings/string_split.h"
+ #include "build/chromeos_buildflags.h"
++#include "chrome/browser/browserlt/browserlt_prefs.h"
+ #include "chrome/browser/extensions/corrupted_extension_reinstaller.h"
+ #include "chrome/browser/extensions/extension_management.h"
+ #include "chrome/browser/extensions/external_install_manager.h"
+@@ -231,7 +232,10 @@
+   CHECK(registry_, base::NotFatalUntil::M161);
+   alive_ = true;
+   // Check soon, and set up the first delayed check.
+-  if (!g_skip_scheduled_checks_for_tests) {
++  // BrowserLT: only when the user opted in. The updater stays enabled and
++  // alive, so CheckNow() (the "Update" button) still starts a check.
++  if (!g_skip_scheduled_checks_for_tests &&
++      browserlt::ExtensionAutoUpdateEnabled(prefs_)) {
+     CheckSoon();
+     ScheduleNextCheck();
+   }
+--- a/chrome/browser/prefs/BUILD.gn
++++ b/chrome/browser/prefs/BUILD.gn
+@@ -69,6 +69,7 @@
+     "//chrome/browser/accessibility/accessibility_prefs",
+     "//chrome/browser/autocomplete:aim_eligibility_service",
+     "//chrome/browser/background/glic",
++    "//chrome/browser/browserlt",
+     "//chrome/browser/component_updater",
+     "//chrome/browser/context_hub",
+     "//chrome/browser/devtools",
+--- a/chrome/browser/prefs/browser_prefs.cc
++++ b/chrome/browser/prefs/browser_prefs.cc
+@@ -24,6 +24,7 @@
+ #include "chrome/browser/accessibility/page_colors_controller.h"
+ #include "chrome/browser/accessibility/prefers_default_scrollbar_styles_prefs.h"
+ #include "chrome/browser/browser_process_impl.h"
++#include "chrome/browser/browserlt/browserlt_prefs.h"
+ #include "chrome/browser/chrome_content_browser_client.h"
+ #include "chrome/browser/component_updater/component_updater_prefs.h"
+ #include "chrome/browser/context_hub/prefs.h"
+@@ -1997,6 +1998,7 @@
+   AimEligibilityService::RegisterProfilePrefs(registry);
+   AnnouncementNotificationService::RegisterProfilePrefs(registry);
+   autofill::prefs::RegisterProfilePrefs(registry);
++  browserlt::RegisterProfilePrefs(registry);
+   browsing_data::prefs::RegisterBrowserUserPrefs(registry);
+   capture_policy::RegisterProfilePrefs(registry);
+   certificate_transparency::prefs::RegisterPrefs(registry);
