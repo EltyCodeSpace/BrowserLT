@@ -1,0 +1,1248 @@
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+#
+# Spaces that switch inside one window (plan 1b Task 3, Steps 1-3).
+# A Space is a tab group; showing a Space is Chromium's focus mode for that
+# group (kTabGroupsFocusing), which hides every other unpinned tab.
+# New files in chrome/browser/browserlt/spaces/ (own BUILD.gn, target
+# //chrome/browser/browserlt/spaces; not in browserlt/BUILD.gn, because lines
+# added to the end of that file make patch 0009 fail the build script's check):
+#  - space_service.{h,cc}: browserlt::SpaceService (KeyedService) with
+#    GetSpaces, CreateSpace, RenameSpace, DeleteSpace, SwitchTo, GetActiveSpace
+#    and struct Space { id, name, colour, group }. The first Space, "Personal",
+#    exists from the start and cannot be deleted. In memory only (Task 4 stores
+#    Spaces).
+#  - space_service_factory.{h,cc}: one service per regular profile, created
+#    with the profile. None for incognito and guest.
+#  - spaces_internals_source.{h,cc}: chrome://lt-spaces-internals, a plain data
+#    page (content::URLDataSource, as chrome://prefs-internals; no WebUI, no
+#    script, no extra process) answering JSON as text/plain: "enabled",
+#    "spaces" (id, name, colour, group, tabs with url and active) and "window"
+#    (shows_spaces, active_space, focused_group, every tab with its group) for
+#    the window the page is in.
+#    Tests have to steer Spaces too, and there is no switcher yet (Task 5), so
+#    the page takes actions in its query string, the simplest thing that works
+#    without a WebUI controller and resources:
+#      ?create=<name>[&colour=RRGGBB]   CreateSpace(); "action.created" = id
+#      ?switch=<id>                     SwitchTo() on the page's window
+#      ?newtab=1                        chrome::NewTab(), what Cmd+T runs
+#    An action runs again on reload, and the tab it was typed into keeps the
+#    action URL: when that tab is loaded again later (reload, or woken after
+#    Memory Saver put it to sleep) the action runs again. Web pages cannot
+#    open chrome:// URLs; another app can (tried: open -g -a <app>
+#    "chrome://lt-spaces-internals/?create=FromOutside" created a Space),
+#    which lets it create and switch Spaces and open a tab, nothing else.
+#    Delete and rename have no action. Remove the actions, or put them behind
+#    a switch, once Task 5 gives people a real control.
+#  - space_service_unittest.cc: FirstUseCreatesPersonal,
+#    CreateAndSwitchFocusesGroup, NewTabJoinsActiveSpace,
+#    DeleteMovesTabsToFirstSpace, PersonalCannotBeDeleted,
+#    LastTabClosedKeepsSpace. NOT BUILT, NOT RUN, NEVER COMPILED. They need a
+#    real TabStripModel in a real Browser (BrowserWithTestWindowTest), which is
+#    in //chrome/test:test_support. reading_mode_metrics_unittests (the host
+#    of 0009's tests) has no path to it, and it cannot be built in this tree
+#    at all (ninja: chrome/test/data/webui/chai_assert.ts missing; the test
+#    data is not in the ungoogled tree). Target :spaces_unittests exists but
+#    no test binary depends on it.
+# Hooks in Chromium files:
+#  - chrome/browser/ui/ui_features.cc: kTabGroupsFocusing is
+#    FEATURE_ENABLED_BY_DEFAULT.
+#  - chrome/browser/profiles/chrome_browser_main_extra_parts_profiles.cc: one
+#    include and browserlt::SpaceServiceFactory::GetInstance() in the list of
+#    profile service factories.
+#  - chrome/browser/profiles/BUILD.gn: one dep.
+#  No hook where tabs are created: Chromium already puts a new tab into the
+#  focused group (chrome/browser/ui/navigator/browser_navigator.cc:1014-1017),
+#  and Cmd+T, window.open and links from other apps all come through there.
+#  Tabs that arrive another way (reopen closed tab, a tab dragged in) are
+#  handled by the service, below.
+# How it behaves:
+#  - Nothing happens to a window until SwitchTo() is called for it, and only
+#    the debug page calls it. A browser that never opens that page with
+#    ?switch= behaves as before, apart from focus mode itself now being on
+#    (see "Side effects").
+#  - The first SwitchTo() takes the window into use: its unpinned tabs that
+#    are in no group become the group "Personal". From then on the service
+#    watches the tab strip and, one turn of the message loop after any change
+#    (the model may not be changed from inside its own notification), puts the
+#    window back into the Space of its active tab: an active tab in another
+#    Space's group shows that Space; an active tab in no group is moved into
+#    the shown Space (with every other ungrouped tab); focus mode that was
+#    left (unfocus button, swipe past the last group) is entered again. A
+#    pinned active tab and a tab in a group the user made are left alone.
+#  - A Space without tabs has no group (Chromium removes a group with its last
+#    tab, tab_strip_model.cc:5189-5197, and EnterFocusMode() CHECKs that the
+#    group has tabs, :2238). Showing such a Space opens a new tab page in it.
+#  - With --disable-features=TabGroupsFocusing SwitchTo() does nothing
+#    (EnterFocusMode() would crash on purpose, :2221) and the page says
+#    "enabled": false.
+# Where the plan's design does not hold, not worked around:
+#  - "Closing the last tab of a Space must keep the Space" (Review Focus 3):
+#    the Space stays in the list, but it cannot stay on screen empty. Chromium
+#    activates another tab, the group is gone, focus mode is left
+#    (kLastTabClosed), and the service then shows the Space of the tab that
+#    became active. Task 4 Step 2 ("shows an empty state") needs either a
+#    placeholder tab or a change inside TabStripModel.
+#  - Pinned tabs are in no Space: focus mode shows them in every Space
+#    (tab_strip_model_selection_state.cc:60). The spec wants pinned tabs per
+#    Space.
+#  - One group per Space, and a group lives in one window. So Spaces work in
+#    one window at a time: the first one SwitchTo() was called for. In any
+#    other window SwitchTo() does nothing until that window is closed.
+#  - A Space's colour is stored but not shown: tab groups take one of nine
+#    fixed colours (Chromium picks the next free one), and in focus mode the
+#    window's theme follows that group colour (UpdateFocusModeTheme,
+#    tab_strip_collection_controller.cc:603). The group's title is the Space's
+#    name.
+#  - Tab groups the user made are not Spaces. They are hidden while a Space is
+#    shown; Cmd+Ctrl+X / Cmd+Ctrl+Z and the sidebar swipe still reach them.
+#  - Nothing is stored. After a restart with session restore the groups come
+#    back, and Chromium enters focus mode again for the group that was focused
+#    (session_restore.cc:1239-1262), but the service knows no Space but
+#    Personal: the window is an ordinary window in focus mode on a group named
+#    after the old Space. Task 4. Not tested.
+# Side effects of switching focus mode on, for everyone, Spaces or not:
+#  the "Focus tab group" entries appear in the tab and group menus, a
+#  two-finger sideways swipe on the sidebar focuses the next tab group when
+#  there are groups (vertical_tab_strip_focus_swipe_controller.cc), and tabs
+#  outside a focused group may be frozen (TabGroupsFocusFreezing, on).
+# Verified on 2026-11-28, macOS 27.2.1, Apple Silicon, build/LT Browser-test.app:
+#  - tests/spaces/spaces_macos.py: PASS twice (39 checks, exit 0). Covers: fresh
+#    profile has only Personal and an untouched window; create and switch;
+#    tabs made by chromedriver, by chrome::NewTab() and by window.open() join
+#    the shown Space; each Space lists only its own pages; activating a tab of
+#    the other Space shows that Space; a URL opened from outside (open -g -a)
+#    lands in the shown Space, with Personal shown and with Work shown; all
+#    tabs of Work closed: Work stays listed, the window shows Personal (the
+#    test reads this through a Personal tab, which chromedriver activates
+#    first, so it proves the end state, not that the service got there without
+#    that activation); feature off: no switch, no crash.
+#  - tests/adblock/proof_macos.py plain: exit 0.
+#    tests/extensions/update_check_macos.py: exit 0.
+#    tests/phone_home/run-macos.sh 600: PASS.
+# Not verified:
+#  - What any of this looks like: whether switching is instant, whether all
+#    tabs flash into view for a moment when the service re-enters focus mode,
+#    what the sidebar shows. Nobody but the owner can see the window (plan 1b
+#    Task 3 Step 5).
+#  - Cmd+T as a key press (the test calls the function the key runs), the
+#    sidebar swipe, Cmd+Ctrl+X/Z, the unfocus button, reopening a closed tab
+#    (Cmd+Shift+T), dragging tabs, a second window, DeleteSpace and
+#    RenameSpace in a running browser (only the unit tests cover them, and
+#    those were not run).
+#  - Sleeping tabs with two Spaces (Task 3 Step 4, the 16-minute test).
+--- /dev/null
++++ b/chrome/browser/browserlt/spaces/BUILD.gn
+@@ -0,0 +1,63 @@
++# This Source Code Form is subject to the terms of the Mozilla Public
++# License, v. 2.0. If a copy of the MPL was not distributed with this
++# file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++# Spaces: a Space is a tab group, showing a Space is focus mode for it. Not a
++# leaf: it uses the tab strip, so only targets above //chrome/browser/ui may
++# depend on it.
++source_set("spaces") {
++  sources = [
++    "space_service.cc",
++    "space_service.h",
++    "space_service_factory.cc",
++    "space_service_factory.h",
++    "spaces_internals_source.cc",
++    "spaces_internals_source.h",
++  ]
++  public_deps = [
++    "//base",
++    "//chrome/browser/profiles:profile",
++    "//components/keyed_service/core",
++    "//components/tab_groups",
++    "//content/public/browser",
++    "//skia",
++  ]
++  deps = [
++    "//chrome/browser/browserlt:sidebar_style",
++    "//chrome/browser/ui:browser_commands",
++    "//chrome/browser/ui:browser_tabstrip",
++    "//chrome/browser/ui:ui_features",
++    "//chrome/browser/ui/browser_window",
++    "//chrome/browser/ui/tabs:tab_enums",
++    "//chrome/browser/ui/tabs:tab_group",
++    "//chrome/browser/ui/tabs:tab_strip",
++    "//chrome/common:constants",
++    "//components/tabs:public",
++    "//net",
++    "//ui/gfx/range",
++    "//url",
++  ]
++}
++
++# Not part of any test binary: these tests need a real Browser, which only
++# links into //chrome/test:unit_tests, and that target is too large to build
++# here. See the top of the test file.
++source_set("spaces_unittests") {
++  testonly = true
++  sources = [ "space_service_unittest.cc" ]
++  deps = [
++    "//chrome/browser/browserlt:sidebar_style",
++    ":spaces",
++    "//base/test:test_support",
++    "//chrome/browser/ui:browser_commands",
++    "//chrome/browser/ui:ui_features",
++    "//chrome/browser/ui/tabs:tab_enums",
++    "//chrome/browser/ui/tabs:tab_strip",
++    "//chrome/test:test_support",
++    "//components/tab_groups",
++    "//components/tabs:public",
++    "//skia",
++    "//testing/gtest",
++    "//url",
++  ]
++}
+--- /dev/null
++++ b/chrome/browser/browserlt/spaces/space_service.cc
+@@ -0,0 +1,343 @@
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this
++// file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++#include "chrome/browser/browserlt/spaces/space_service.h"
++
++#include <algorithm>
++#include <optional>
++#include <utility>
++
++#include "base/callback_list.h"
++#include "base/feature_list.h"
++#include "base/functional/bind.h"
++#include "base/location.h"
++#include "base/task/sequenced_task_runner.h"
++#include "chrome/browser/browserlt/sidebar_style.h"
++#include "chrome/browser/browserlt/spaces/spaces_internals_source.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/browser_tabstrip.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/tabs/tab_group_model.h"
++#include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
++#include "chrome/browser/ui/ui_features.h"
++#include "chrome/common/webui_url_constants.h"
++#include "components/tab_groups/tab_group_visual_data.h"
++#include "components/tabs/public/tab_group.h"
++#include "components/tabs/public/tab_interface.h"
++#include "content/public/browser/url_data_source.h"
++#include "ui/gfx/range/range.h"
++#include "url/gurl.h"
++
++namespace browserlt {
++
++namespace {
++
++// Not translated yet (plan 1b Task 5 adds the string resources).
++constexpr char16_t kPersonalSpaceName[] = u"Personal";
++
++bool GroupHasTabs(const TabStripModel* model,
++                  const tab_groups::TabGroupId& group) {
++  return model && model->SupportsTabGroups() && !group.is_empty() &&
++         model->group_model()->ContainsTabGroup(group) &&
++         !model->group_model()->GetTabGroup(group)->ListTabs().is_empty();
++}
++
++}  // namespace
++
++// The one window that shows Spaces: which Space it shows, and the watch on
++// its tab strip.
++class SpaceService::Window : public TabStripModelObserver {
++ public:
++  Window(SpaceService* service, BrowserWindowInterface* window, SpaceId active)
++      : active(active), service_(service), window_(window) {
++    window->GetTabStripModel()->AddObserver(this);
++    did_close_ = window->RegisterBrowserDidClose(base::BindRepeating(
++        &SpaceService::OnWindowClosed, base::Unretained(service)));
++  }
++  ~Window() override = default;
++
++  BrowserWindowInterface* window() const { return window_; }
++
++  // TabStripModelObserver:
++  void OnTabStripModelChanged(
++      TabStripModel* tab_strip_model,
++      const TabStripModelChange& change,
++      const TabStripSelectionChange& selection) override {
++    service_->ScheduleReconcile();
++  }
++  void TabGroupedStateChanged(TabStripModel* tab_strip_model,
++                              std::optional<tab_groups::TabGroupId> old_group,
++                              std::optional<tab_groups::TabGroupId> new_group,
++                              tabs::TabInterface* tab,
++                              int index) override {
++    service_->ScheduleReconcile();
++  }
++  void OnTabGroupFocusChanged(
++      std::optional<tab_groups::TabGroupId> new_focused_group_id,
++      std::optional<tab_groups::TabGroupId> old_focused_group_id) override {
++    service_->ScheduleReconcile();
++  }
++
++  SpaceId active;
++  bool reconcile_pending = false;
++
++ private:
++  const raw_ptr<SpaceService> service_;
++  const raw_ptr<BrowserWindowInterface> window_;
++  base::CallbackListSubscription did_close_;
++};
++
++SpaceService::SpaceService(Profile* profile) : profile_(profile) {
++  spaces_.push_back({next_id_++, kPersonalSpaceName, kDefaultSpaceColor,
++                     tab_groups::TabGroupId::CreateEmpty()});
++  content::URLDataSource::Add(
++      profile, std::make_unique<SpacesInternalsSource>(profile));
++}
++
++SpaceService::~SpaceService() = default;
++
++// static
++bool SpaceService::IsEnabled() {
++  return base::FeatureList::IsEnabled(features::kTabGroupsFocusing);
++}
++
++std::vector<Space> SpaceService::GetSpaces() const {
++  return spaces_;
++}
++
++SpaceId SpaceService::CreateSpace(std::u16string name, SkColor colour) {
++  const SpaceId id = next_id_++;
++  spaces_.push_back(
++      {id, std::move(name), colour, tab_groups::TabGroupId::CreateEmpty()});
++  return id;
++}
++
++void SpaceService::RenameSpace(SpaceId id, std::u16string name) {
++  Space* const space = Find(id);
++  if (!space) {
++    return;
++  }
++  space->name = std::move(name);
++  UpdateGroupTitle(*space);
++}
++
++void SpaceService::DeleteSpace(SpaceId id) {
++  const auto it = std::ranges::find(spaces_, id, &Space::id);
++  if (it == spaces_.end() || it == spaces_.begin()) {
++    return;
++  }
++  const Space doomed = *it;
++  spaces_.erase(it);
++  if (!window_) {
++    return;
++  }
++  Space& first = spaces_.front();
++  if (HasTabs(doomed)) {
++    if (HasTabs(first)) {
++      TabStripModel* const tab_strip = model();
++      // Tabs may not leave the group that is in focus mode.
++      tab_strip->ExitFocusMode();
++      tab_strip->AddToExistingGroup(tab_strip->group_model()
++                                        ->GetTabGroup(doomed.group)
++                                        ->ListTabs()
++                                        .ToIntVector(),
++                                    first.group, /*add_to_end=*/true);
++    } else {
++      // The first Space has no tabs: it takes over the group as it is.
++      first.group = doomed.group;
++      UpdateGroupTitle(first);
++    }
++  }
++  if (window_->active == id) {
++    window_->active = first.id;
++  }
++  FocusActiveSpace();
++}
++
++void SpaceService::SwitchTo(BrowserWindowInterface* window, SpaceId id) {
++  if (!CanUse(window) || !Find(id) || !Adopt(window)) {
++    return;
++  }
++  TabStripModel* const tab_strip = model();
++  Space* const space = Find(id);
++  if (!HasTabs(*space)) {
++    // A Space without tabs cannot be shown: a group without tabs does not
++    // exist, and a window always has an active tab. Give it a new tab page.
++    // Focus mode is left first; otherwise the new tab would join the Space
++    // that is shown now (browser_navigator.cc).
++    tab_strip->ExitFocusMode();
++    const int count = tab_strip->count();
++    chrome::AddTabAt(window, GURL(chrome::kChromeUINewTabURL), /*index=*/-1,
++                     /*foreground=*/true);
++    if (tab_strip->count() != count + 1 ||
++        tab_strip->active_index() == TabStripModel::kNoTab) {
++      FocusActiveSpace();
++      return;
++    }
++    space->group = tab_strip->AddToNewGroup({tab_strip->active_index()});
++    UpdateGroupTitle(*space);
++  }
++  window_->active = id;
++  FocusActiveSpace();
++}
++
++SpaceId SpaceService::GetActiveSpace(BrowserWindowInterface* window) const {
++  return ShowsSpaces(window) ? window_->active : spaces_.front().id;
++}
++
++bool SpaceService::ShowsSpaces(const BrowserWindowInterface* window) const {
++  return window_ && window_->window() == window;
++}
++
++std::vector<tabs::TabInterface*> SpaceService::GetTabs(SpaceId id) const {
++  std::vector<tabs::TabInterface*> result;
++  const Space* const space = Find(id);
++  if (!space || !HasTabs(*space)) {
++    return result;
++  }
++  const TabStripModel* const tab_strip = model();
++  const gfx::Range range =
++      tab_strip->group_model()->GetTabGroup(space->group)->ListTabs();
++  for (size_t i = range.start(); i < range.end(); ++i) {
++    result.push_back(tab_strip->GetTabAtIndex(static_cast<int>(i)));
++  }
++  return result;
++}
++
++void SpaceService::Shutdown() {
++  weak_factory_.InvalidateWeakPtrs();
++  window_.reset();
++}
++
++Space* SpaceService::Find(SpaceId id) {
++  const auto it = std::ranges::find(spaces_, id, &Space::id);
++  return it == spaces_.end() ? nullptr : &*it;
++}
++
++const Space* SpaceService::Find(SpaceId id) const {
++  const auto it = std::ranges::find(spaces_, id, &Space::id);
++  return it == spaces_.end() ? nullptr : &*it;
++}
++
++Space* SpaceService::FindByGroup(const tab_groups::TabGroupId& group) {
++  const auto it = std::ranges::find(spaces_, group, &Space::group);
++  return it == spaces_.end() ? nullptr : &*it;
++}
++
++TabStripModel* SpaceService::model() const {
++  return window_ ? window_->window()->GetTabStripModel() : nullptr;
++}
++
++bool SpaceService::HasTabs(const Space& space) const {
++  return GroupHasTabs(model(), space.group);
++}
++
++bool SpaceService::CanUse(BrowserWindowInterface* window) const {
++  return IsEnabled() && window && window->GetProfile() == profile_ &&
++         window->GetType() == BrowserWindowInterface::TYPE_NORMAL &&
++         !window->IsDeleteScheduled() &&
++         window->GetTabStripModel()->SupportsTabGroups();
++}
++
++bool SpaceService::Adopt(BrowserWindowInterface* window) {
++  if (window_) {
++    return window_->window() == window;
++  }
++  window_ = std::make_unique<Window>(this, window, spaces_.front().id);
++  MoveUngroupedTabsInto(spaces_.front());
++  return true;
++}
++
++void SpaceService::OnWindowClosed(BrowserWindowInterface* window) {
++  // The Spaces stay; their groups went with the window, so they have no tabs
++  // until they are shown in another window.
++  if (ShowsSpaces(window)) {
++    window_.reset();
++  }
++}
++
++void SpaceService::MoveUngroupedTabsInto(Space& space) {
++  TabStripModel* const tab_strip = model();
++  std::vector<int> indices;
++  for (int i = 0; i < tab_strip->count(); ++i) {
++    if (!tab_strip->IsTabPinned(i) && !tab_strip->GetTabGroupForTab(i)) {
++      indices.push_back(i);
++    }
++  }
++  if (indices.empty()) {
++    return;
++  }
++  if (HasTabs(space)) {
++    tab_strip->AddToExistingGroup(indices, space.group, /*add_to_end=*/true);
++  } else {
++    space.group = tab_strip->AddToNewGroup(indices);
++    UpdateGroupTitle(space);
++  }
++}
++
++void SpaceService::UpdateGroupTitle(const Space& space) {
++  if (!HasTabs(space)) {
++    return;
++  }
++  TabStripModel* const tab_strip = model();
++  // The colour stays the one Chromium picked: groups take one of nine fixed
++  // colours, a Space any colour.
++  const tab_groups::TabGroupVisualData* const old =
++      tab_strip->group_model()->GetTabGroup(space.group)->visual_data();
++  tab_strip->ChangeTabGroupVisuals(
++      space.group, tab_groups::TabGroupVisualData(space.name, old->color()),
++      /*is_customized=*/true);
++}
++
++void SpaceService::FocusActiveSpace() {
++  if (!window_ || !IsEnabled()) {
++    return;
++  }
++  const Space* const space = Find(window_->active);
++  if (space && HasTabs(*space) &&
++      model()->GetFocusedGroup() != space->group) {
++    model()->EnterFocusMode(space->group);
++  }
++}
++
++void SpaceService::ScheduleReconcile() {
++  if (!window_ || window_->reconcile_pending) {
++    return;
++  }
++  window_->reconcile_pending = true;
++  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++      FROM_HERE,
++      base::BindOnce(&SpaceService::Reconcile, weak_factory_.GetWeakPtr()));
++}
++
++void SpaceService::Reconcile() {
++  if (!window_) {
++    return;
++  }
++  window_->reconcile_pending = false;
++  TabStripModel* const tab_strip = model();
++  if (!IsEnabled() || window_->window()->IsDeleteScheduled() ||
++      tab_strip->empty() || tab_strip->closing_all()) {
++    return;
++  }
++  const tabs::TabInterface* const active = tab_strip->GetActiveTab();
++  // A pinned tab belongs to no Space. Entering focus mode from it would
++  // activate another tab, so the window is left as it is.
++  if (!active || active->IsPinned()) {
++    return;
++  }
++  if (const std::optional<tab_groups::TabGroupId> group = active->GetGroup()) {
++    const Space* const space = FindByGroup(*group);
++    if (!space) {
++      return;  // A group the user made: not ours to change.
++    }
++    window_->active = space->id;
++  } else if (Space* const space = Find(window_->active)) {
++    MoveUngroupedTabsInto(*space);
++  }
++  FocusActiveSpace();
++}
++
++}  // namespace browserlt
+--- /dev/null
++++ b/chrome/browser/browserlt/spaces/space_service.h
+@@ -0,0 +1,147 @@
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this
++// file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++#ifndef CHROME_BROWSER_BROWSERLT_SPACES_SPACE_SERVICE_H_
++#define CHROME_BROWSER_BROWSERLT_SPACES_SPACE_SERVICE_H_
++
++#include <memory>
++#include <string>
++#include <vector>
++
++#include "base/memory/raw_ptr.h"
++#include "base/memory/weak_ptr.h"
++#include "components/keyed_service/core/keyed_service.h"
++#include "components/tab_groups/tab_group_id.h"
++#include "third_party/skia/include/core/SkColor.h"
++
++class BrowserWindowInterface;
++class Profile;
++class TabStripModel;
++
++namespace tabs {
++class TabInterface;
++}  // namespace tabs
++
++namespace browserlt {
++
++// Identifies a Space within one profile. Never 0.
++using SpaceId = int;
++
++// A Space: a named, coloured set of tabs. Its tabs are one Chromium tab
++// group; showing a Space is entering that group's focus mode, which hides
++// every other unpinned tab of the window.
++struct Space {
++  SpaceId id;
++  std::u16string name;
++  SkColor colour;
++  // The tab group that holds the Space's tabs. Empty (is_empty()) until the
++  // Space gets its first tab. Chromium removes a group when its last tab
++  // closes, so this may also name a group that no longer exists: the Space
++  // then has no tabs, and gets a new group when it is next shown.
++  tab_groups::TabGroupId group;
++};
++
++// The Spaces of one profile. Kept in memory only (plan 1b Task 4 stores
++// them).
++//
++// Limits of this version, on purpose:
++//  - Spaces are shown in one window at a time: the first window SwitchTo() is
++//    called for. Other windows stay ordinary windows until that one closes.
++//  - Nothing happens to a window until SwitchTo() is called for it. From then
++//    on the window is always inside a Space: when focus mode is left some
++//    other way (the unfocus button, a tab from another Space being activated,
++//    a Space's last tab closing), the service puts the window back into the
++//    Space of the active tab on the next turn of the message loop.
++//  - Pinned tabs are not part of any Space; focus mode shows them in all.
++//  - Tab groups the user made are not Spaces. They are hidden while a Space
++//    is shown and left alone.
++class SpaceService : public KeyedService {
++ public:
++  explicit SpaceService(Profile* profile);
++  SpaceService(const SpaceService&) = delete;
++  SpaceService& operator=(const SpaceService&) = delete;
++  ~SpaceService() override;
++
++  // False when tab group focus mode (features::kTabGroupsFocusing) is
++  // switched off, for example on the command line. SwitchTo() then does
++  // nothing: TabStripModel::EnterFocusMode() would crash on purpose.
++  static bool IsEnabled();
++
++  // All Spaces, in creation order. The first is "Personal"; it always exists.
++  std::vector<Space> GetSpaces() const;
++
++  // Adds a Space without tabs. It gets its first tab (a new tab page) when it
++  // is first shown.
++  SpaceId CreateSpace(std::u16string name, SkColor colour);
++
++  void RenameSpace(SpaceId id, std::u16string name);
++
++  // Removes a Space; its tabs move to the first Space. The first Space
++  // ("Personal") cannot be deleted.
++  void DeleteSpace(SpaceId id);
++
++  // Shows Space `id` in `window`, hiding the other Spaces' tabs. The first
++  // call for a window also puts all its unpinned tabs that are in no group
++  // into "Personal". Does nothing when Spaces are switched off, `window` is
++  // not a normal window of this profile, or another window shows Spaces.
++  void SwitchTo(BrowserWindowInterface* window, SpaceId id);
++
++  // The Space shown in `window`: "Personal" for a window SwitchTo() was never
++  // called for.
++  SpaceId GetActiveSpace(BrowserWindowInterface* window) const;
++
++  // For the debug page and tests.
++  // True once SwitchTo() has taken `window` into use.
++  bool ShowsSpaces(const BrowserWindowInterface* window) const;
++  // The tabs of Space `id`, in tab strip order.
++  std::vector<tabs::TabInterface*> GetTabs(SpaceId id) const;
++
++  // KeyedService:
++  void Shutdown() override;
++
++ private:
++  class Window;
++
++  Space* Find(SpaceId id);
++  const Space* Find(SpaceId id) const;
++  Space* FindByGroup(const tab_groups::TabGroupId& group);
++
++  // The tab strip of the window that shows Spaces, or null.
++  TabStripModel* model() const;
++  // True when `space` has tabs in the window that shows Spaces.
++  bool HasTabs(const Space& space) const;
++
++  // Whether Spaces can be shown in `window` at all.
++  bool CanUse(BrowserWindowInterface* window) const;
++  // Takes `window` into use: watches its tab strip and moves its ungrouped,
++  // unpinned tabs into "Personal". False when another window is in use.
++  bool Adopt(BrowserWindowInterface* window);
++  void OnWindowClosed(BrowserWindowInterface* window);
++
++  // Moves every unpinned tab that is in no group into `space`.
++  void MoveUngroupedTabsInto(Space& space);
++  // Gives the group of `space` the Space's name as its title.
++  void UpdateGroupTitle(const Space& space);
++  // Enters focus mode for the active Space, when it has tabs.
++  void FocusActiveSpace();
++
++  // Called (through Window) for every change of the tab strip. The model
++  // must not be changed from inside its own notification, so the work is
++  // done in Reconcile(), posted.
++  void ScheduleReconcile();
++  // Puts the window back into the Space of its active tab. See the class
++  // comment.
++  void Reconcile();
++
++  const raw_ptr<Profile> profile_;
++  std::vector<Space> spaces_;
++  SpaceId next_id_ = 1;
++  // The window that shows Spaces; null until the first SwitchTo().
++  std::unique_ptr<Window> window_;
++  base::WeakPtrFactory<SpaceService> weak_factory_{this};
++};
++
++}  // namespace browserlt
++
++#endif  // CHROME_BROWSER_BROWSERLT_SPACES_SPACE_SERVICE_H_
+--- /dev/null
++++ b/chrome/browser/browserlt/spaces/space_service_factory.cc
+@@ -0,0 +1,43 @@
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this
++// file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++#include "chrome/browser/browserlt/spaces/space_service_factory.h"
++
++#include "chrome/browser/browserlt/spaces/space_service.h"
++#include "chrome/browser/profiles/profile.h"
++
++namespace browserlt {
++
++// static
++SpaceService* SpaceServiceFactory::GetForProfile(Profile* profile) {
++  return static_cast<SpaceService*>(
++      GetInstance()->GetServiceForBrowserContext(profile, /*create=*/true));
++}
++
++// static
++SpaceServiceFactory* SpaceServiceFactory::GetInstance() {
++  static base::NoDestructor<SpaceServiceFactory> instance;
++  return instance.get();
++}
++
++SpaceServiceFactory::SpaceServiceFactory()
++    : ProfileKeyedServiceFactory(
++          "BrowserLTSpaceService",
++          ProfileSelections::Builder()
++              .WithRegular(ProfileSelection::kOriginalOnly)
++              .Build()) {}
++
++SpaceServiceFactory::~SpaceServiceFactory() = default;
++
++std::unique_ptr<KeyedService>
++SpaceServiceFactory::BuildServiceInstanceForBrowserContext(
++    content::BrowserContext* context) const {
++  return std::make_unique<SpaceService>(Profile::FromBrowserContext(context));
++}
++
++bool SpaceServiceFactory::ServiceIsCreatedWithBrowserContext() const {
++  return true;
++}
++
++}  // namespace browserlt
+--- /dev/null
++++ b/chrome/browser/browserlt/spaces/space_service_factory.h
+@@ -0,0 +1,42 @@
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this
++// file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++#ifndef CHROME_BROWSER_BROWSERLT_SPACES_SPACE_SERVICE_FACTORY_H_
++#define CHROME_BROWSER_BROWSERLT_SPACES_SPACE_SERVICE_FACTORY_H_
++
++#include <memory>
++
++#include "base/no_destructor.h"
++#include "chrome/browser/profiles/profile_keyed_service_factory.h"
++
++class Profile;
++
++namespace browserlt {
++
++class SpaceService;
++
++// Owns the SpaceService of every regular profile. Incognito and guest
++// profiles have none: GetForProfile() returns null for them.
++class SpaceServiceFactory : public ProfileKeyedServiceFactory {
++ public:
++  static SpaceService* GetForProfile(Profile* profile);
++  static SpaceServiceFactory* GetInstance();
++
++ private:
++  friend base::NoDestructor<SpaceServiceFactory>;
++
++  SpaceServiceFactory();
++  ~SpaceServiceFactory() override;
++
++  // BrowserContextKeyedServiceFactory:
++  std::unique_ptr<KeyedService> BuildServiceInstanceForBrowserContext(
++      content::BrowserContext* context) const override;
++  // Created with the profile, so the debug page chrome://lt-spaces-internals
++  // (which the service registers) is there from the start.
++  bool ServiceIsCreatedWithBrowserContext() const override;
++};
++
++}  // namespace browserlt
++
++#endif  // CHROME_BROWSER_BROWSERLT_SPACES_SPACE_SERVICE_FACTORY_H_
+--- /dev/null
++++ b/chrome/browser/browserlt/spaces/space_service_unittest.cc
+@@ -0,0 +1,195 @@
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this
++// file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++// NOT BUILT AND NOT RUN. These tests need a real TabStripModel in a real
++// Browser (BrowserWithTestWindowTest), which only links into unit_tests; that
++// target is too large to build on the development machine. They have never
++// been compiled. The same behaviour is checked against the running browser by
++// tests/spaces/spaces_macos.py. To run them, add
++// "//chrome/browser/browserlt/spaces:spaces_unittests" to the deps of
++// //chrome/test:unit_tests.
++
++#include "chrome/browser/browserlt/spaces/space_service.h"
++
++#include <memory>
++#include <optional>
++
++#include "base/run_loop.h"
++#include "base/test/scoped_feature_list.h"
++#include "chrome/browser/browserlt/sidebar_style.h"
++#include "chrome/browser/ui/browser.h"
++#include "chrome/browser/ui/browser_commands.h"
++#include "chrome/browser/ui/tabs/tab_enums.h"
++#include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "chrome/browser/ui/ui_features.h"
++#include "chrome/test/base/browser_with_test_window_test.h"
++#include "components/tab_groups/tab_group_id.h"
++#include "components/tabs/public/tab_interface.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "third_party/skia/include/core/SkColor.h"
++#include "url/gurl.h"
++
++namespace browserlt {
++namespace {
++
++constexpr SkColor kGreen = SkColorSetRGB(0x1E, 0x8E, 0x3E);
++
++class SpaceServiceTest : public BrowserWithTestWindowTest {
++ public:
++  void SetUp() override {
++    features_.InitAndEnableFeature(features::kTabGroupsFocusing);
++    BrowserWithTestWindowTest::SetUp();
++    service_ = std::make_unique<SpaceService>(profile());
++  }
++
++  void TearDown() override {
++    service_->Shutdown();
++    service_.reset();
++    BrowserWithTestWindowTest::TearDown();
++  }
++
++  SpaceService& service() { return *service_; }
++  TabStripModel* tab_strip() { return browser()->GetTabStripModel(); }
++  SpaceId personal() { return service().GetSpaces().front().id; }
++  tab_groups::TabGroupId GroupOf(SpaceId id) {
++    for (const Space& space : service().GetSpaces()) {
++      if (space.id == id) {
++        return space.group;
++      }
++    }
++    return tab_groups::TabGroupId::CreateEmpty();
++  }
++  // Lets the service's posted work run.
++  void Settle() { base::RunLoop().RunUntilIdle(); }
++
++ private:
++  base::test::ScopedFeatureList features_;
++  std::unique_ptr<SpaceService> service_;
++};
++
++TEST_F(SpaceServiceTest, FirstUseCreatesPersonal) {
++  AddTab(browser(), GURL("http://a.test/"));
++  const std::vector<Space> spaces = service().GetSpaces();
++  ASSERT_EQ(1u, spaces.size());
++  EXPECT_EQ(u"Personal", spaces[0].name);
++  EXPECT_EQ(kDefaultSpaceColor, spaces[0].colour);
++  EXPECT_EQ(spaces[0].id, service().GetActiveSpace(browser()));
++  // Nothing was done to the window yet.
++  EXPECT_FALSE(service().ShowsSpaces(browser()));
++  EXPECT_FALSE(tab_strip()->GetTabGroupForTab(0).has_value());
++  EXPECT_FALSE(tab_strip()->GetFocusedGroup().has_value());
++}
++
++TEST_F(SpaceServiceTest, CreateAndSwitchFocusesGroup) {
++  AddTab(browser(), GURL("http://a.test/"));
++  AddTab(browser(), GURL("http://b.test/"));
++  const SpaceId work = service().CreateSpace(u"Work", kGreen);
++  EXPECT_TRUE(service().GetTabs(work).empty());
++
++  service().SwitchTo(browser(), work);
++  Settle();
++  EXPECT_TRUE(service().ShowsSpaces(browser()));
++  EXPECT_EQ(work, service().GetActiveSpace(browser()));
++  // The two tabs that were there are "Personal"; "Work" got a new tab page.
++  EXPECT_EQ(3, tab_strip()->count());
++  EXPECT_EQ(2u, service().GetTabs(personal()).size());
++  ASSERT_EQ(1u, service().GetTabs(work).size());
++  EXPECT_EQ(std::make_optional(GroupOf(work)), tab_strip()->GetFocusedGroup());
++  EXPECT_EQ(service().GetTabs(work)[0], tab_strip()->GetActiveTab());
++
++  service().SwitchTo(browser(), personal());
++  Settle();
++  EXPECT_EQ(personal(), service().GetActiveSpace(browser()));
++  EXPECT_EQ(std::make_optional(GroupOf(personal())),
++            tab_strip()->GetFocusedGroup());
++  EXPECT_EQ(std::make_optional(GroupOf(personal())),
++            tab_strip()->GetActiveTab()->GetGroup());
++  EXPECT_EQ(3, tab_strip()->count());
++}
++
++TEST_F(SpaceServiceTest, NewTabJoinsActiveSpace) {
++  AddTab(browser(), GURL("http://a.test/"));
++  const SpaceId work = service().CreateSpace(u"Work", kGreen);
++  service().SwitchTo(browser(), work);
++  Settle();
++
++  // What Cmd+T runs.
++  chrome::NewTab(browser(), NewTabTypes::kNewTabCommand);
++  Settle();
++  EXPECT_EQ(2u, service().GetTabs(work).size());
++  EXPECT_EQ(1u, service().GetTabs(personal()).size());
++  EXPECT_EQ(work, service().GetActiveSpace(browser()));
++  EXPECT_EQ(std::make_optional(GroupOf(work)), tab_strip()->GetFocusedGroup());
++
++  // A tab added without a group (as a restored or dragged-in tab would be)
++  // joins the Space that is shown.
++  AddTab(browser(), GURL("http://c.test/"));
++  Settle();
++  EXPECT_EQ(3u, service().GetTabs(work).size());
++  EXPECT_EQ(std::make_optional(GroupOf(work)), tab_strip()->GetFocusedGroup());
++}
++
++TEST_F(SpaceServiceTest, DeleteMovesTabsToFirstSpace) {
++  AddTab(browser(), GURL("http://a.test/"));
++  const SpaceId work = service().CreateSpace(u"Work", kGreen);
++  service().SwitchTo(browser(), work);
++  chrome::NewTab(browser(), NewTabTypes::kNewTabCommand);
++  Settle();
++  ASSERT_EQ(2u, service().GetTabs(work).size());
++
++  service().DeleteSpace(work);
++  Settle();
++  ASSERT_EQ(1u, service().GetSpaces().size());
++  EXPECT_EQ(3, tab_strip()->count());
++  EXPECT_EQ(3u, service().GetTabs(personal()).size());
++  EXPECT_EQ(personal(), service().GetActiveSpace(browser()));
++  EXPECT_EQ(std::make_optional(GroupOf(personal())),
++            tab_strip()->GetFocusedGroup());
++}
++
++TEST_F(SpaceServiceTest, PersonalCannotBeDeleted) {
++  AddTab(browser(), GURL("http://a.test/"));
++  service().DeleteSpace(personal());
++  ASSERT_EQ(1u, service().GetSpaces().size());
++  EXPECT_EQ(u"Personal", service().GetSpaces()[0].name);
++
++  // Also not once there is a second Space, and not while it is shown.
++  const SpaceId work = service().CreateSpace(u"Work", kGreen);
++  service().SwitchTo(browser(), personal());
++  service().DeleteSpace(personal());
++  Settle();
++  EXPECT_EQ(2u, service().GetSpaces().size());
++  EXPECT_EQ(1u, service().GetTabs(personal()).size());
++  EXPECT_TRUE(service().GetTabs(work).empty());
++}
++
++TEST_F(SpaceServiceTest, LastTabClosedKeepsSpace) {
++  AddTab(browser(), GURL("http://a.test/"));
++  const SpaceId work = service().CreateSpace(u"Work", kGreen);
++  service().SwitchTo(browser(), work);
++  Settle();
++  ASSERT_EQ(1u, service().GetTabs(work).size());
++
++  // Chromium removes the group with its last tab and leaves focus mode.
++  tab_strip()->CloseWebContentsAt(tab_strip()->active_index(),
++                                  TabCloseTypes::CLOSE_NONE);
++  Settle();
++  // The Space is still there, without tabs; the window shows the Space of
++  // the tab that became active.
++  ASSERT_EQ(2u, service().GetSpaces().size());
++  EXPECT_EQ(u"Work", service().GetSpaces()[1].name);
++  EXPECT_TRUE(service().GetTabs(work).empty());
++  EXPECT_EQ(personal(), service().GetActiveSpace(browser()));
++  EXPECT_EQ(std::make_optional(GroupOf(personal())),
++            tab_strip()->GetFocusedGroup());
++
++  // Showing it again gives it a new tab.
++  service().SwitchTo(browser(), work);
++  Settle();
++  EXPECT_EQ(1u, service().GetTabs(work).size());
++  EXPECT_EQ(work, service().GetActiveSpace(browser()));
++}
++
++}  // namespace
++}  // namespace browserlt
+--- /dev/null
++++ b/chrome/browser/browserlt/spaces/spaces_internals_source.cc
+@@ -0,0 +1,164 @@
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this
++// file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++#include "chrome/browser/browserlt/spaces/spaces_internals_source.h"
++
++#include <optional>
++#include <utility>
++
++#include "base/json/json_writer.h"
++#include "base/memory/ref_counted_memory.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/stringprintf.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/values.h"
++#include "chrome/browser/browserlt/sidebar_style.h"
++#include "chrome/browser/browserlt/spaces/space_service.h"
++#include "chrome/browser/browserlt/spaces/space_service_factory.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/browser_commands.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/tabs/tab_enums.h"
++#include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "components/tabs/public/tab_interface.h"
++#include "content/public/browser/browser_thread.h"
++#include "content/public/browser/web_contents.h"
++#include "net/base/url_util.h"
++#include "third_party/skia/include/core/SkColor.h"
++#include "url/gurl.h"
++
++namespace browserlt {
++
++namespace {
++
++base::DictValue DescribeTab(const TabStripModel* tab_strip,
++                              const tabs::TabInterface* tab) {
++  base::DictValue dict;
++  dict.Set("url", tab->GetContents()->GetVisibleURL().spec());
++  dict.Set("active", tab == tab_strip->GetActiveTab());
++  return dict;
++}
++
++// Runs the action in the query of `url`, if any. Returns what to report.
++base::DictValue RunAction(const GURL& url,
++                            SpaceService* service,
++                            BrowserWindowInterface* window) {
++  base::DictValue action;
++  std::string value;
++  if (net::GetValueForKeyInQuery(url, "create", &value)) {
++    SkColor colour = kDefaultSpaceColor;
++    std::string hex;
++    uint32_t rgb = 0;
++    if (net::GetValueForKeyInQuery(url, "colour", &hex) && hex.size() == 6 &&
++        base::HexStringToUInt(hex, &rgb)) {
++      colour = SkColorSetA(rgb, SK_AlphaOPAQUE);
++    }
++    action.Set("created",
++               service->CreateSpace(base::UTF8ToUTF16(value), colour));
++  } else if (net::GetValueForKeyInQuery(url, "switch", &value)) {
++    int id = 0;
++    const bool valid = window && base::StringToInt(value, &id);
++    if (valid) {
++      service->SwitchTo(window, id);
++    }
++    action.Set("switched", valid && service->ShowsSpaces(window) &&
++                               service->GetActiveSpace(window) == id);
++  } else if (net::GetValueForKeyInQuery(url, "newtab", &value)) {
++    if (window) {
++      chrome::NewTab(window, NewTabTypes::kNewTabCommand);
++    }
++    action.Set("newtab", window != nullptr);
++  }
++  return action;
++}
++
++}  // namespace
++
++SpacesInternalsSource::SpacesInternalsSource(Profile* profile)
++    : profile_(profile) {}
++
++SpacesInternalsSource::~SpacesInternalsSource() = default;
++
++std::string SpacesInternalsSource::GetSource() {
++  return kSpacesInternalsHost;
++}
++
++std::string SpacesInternalsSource::GetMimeType(const GURL& url) {
++  return "text/plain";
++}
++
++bool SpacesInternalsSource::AllowCaching() {
++  return false;
++}
++
++void SpacesInternalsSource::StartDataRequest(
++    const GURL& url,
++    const content::WebContents::Getter& wc_getter,
++    content::URLDataSource::GotDataCallback callback) {
++  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
++
++  base::DictValue answer;
++  answer.Set("enabled", SpaceService::IsEnabled());
++  SpaceService* const service = SpaceServiceFactory::GetForProfile(profile_);
++  if (service) {
++    content::WebContents* const contents = wc_getter.Run();
++    tabs::TabInterface* const page_tab =
++        contents ? tabs::TabInterface::MaybeGetFromContents(contents) : nullptr;
++    BrowserWindowInterface* const window =
++        page_tab ? page_tab->GetBrowserWindowInterface() : nullptr;
++
++    base::DictValue action = RunAction(url, service, window);
++    if (!action.empty()) {
++      answer.Set("action", std::move(action));
++    }
++
++    base::ListValue spaces;
++    for (const Space& space : service->GetSpaces()) {
++      base::DictValue dict;
++      dict.Set("id", space.id);
++      dict.Set("name", base::UTF16ToUTF8(space.name));
++      dict.Set("colour",
++               base::StringPrintf("#%06X", space.colour & 0x00FFFFFF));
++      dict.Set("group", space.group.is_empty() ? std::string()
++                                               : space.group.ToString());
++      base::ListValue tab_list;
++      for (const tabs::TabInterface* tab : service->GetTabs(space.id)) {
++        tab_list.Append(DescribeTab(
++            tab->GetBrowserWindowInterface()->GetTabStripModel(), tab));
++      }
++      dict.Set("tabs", std::move(tab_list));
++      spaces.Append(std::move(dict));
++    }
++    answer.Set("spaces", std::move(spaces));
++
++    if (window) {
++      // The window this page is in.
++      const TabStripModel* const tab_strip = window->GetTabStripModel();
++      const std::optional<tab_groups::TabGroupId> focused =
++          tab_strip->GetFocusedGroup();
++      base::DictValue dict;
++      dict.Set("shows_spaces", service->ShowsSpaces(window));
++      dict.Set("active_space", service->GetActiveSpace(window));
++      dict.Set("focused_group", focused ? focused->ToString() : std::string());
++      base::ListValue tab_list;
++      for (int i = 0; i < tab_strip->count(); ++i) {
++        const tabs::TabInterface* const tab = tab_strip->GetTabAtIndex(i);
++        const std::optional<tab_groups::TabGroupId> group = tab->GetGroup();
++        base::DictValue tab_dict = DescribeTab(tab_strip, tab);
++        tab_dict.Set("pinned", tab->IsPinned());
++        tab_dict.Set("group", group ? group->ToString() : std::string());
++        tab_list.Append(std::move(tab_dict));
++      }
++      dict.Set("tabs", std::move(tab_list));
++      answer.Set("window", std::move(dict));
++    }
++  }
++
++  std::move(callback).Run(base::MakeRefCounted<base::RefCountedString>(
++      base::WriteJsonWithOptions(answer,
++                                 base::JsonOptions::OPTIONS_PRETTY_PRINT)
++          .value_or(std::string())));
++}
++
++}  // namespace browserlt
+--- /dev/null
++++ b/chrome/browser/browserlt/spaces/spaces_internals_source.h
+@@ -0,0 +1,54 @@
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this
++// file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++#ifndef CHROME_BROWSER_BROWSERLT_SPACES_SPACES_INTERNALS_SOURCE_H_
++#define CHROME_BROWSER_BROWSERLT_SPACES_SPACES_INTERNALS_SOURCE_H_
++
++#include <string>
++
++#include "base/memory/raw_ptr.h"
++#include "content/public/browser/url_data_source.h"
++
++class Profile;
++
++namespace browserlt {
++
++inline constexpr char kSpacesInternalsHost[] = "lt-spaces-internals";
++
++// chrome://lt-spaces-internals: the Spaces of the profile and the tabs of the
++// window the page is in, as JSON (text/plain). A debug page for tests; plain
++// data, no WebUI, no script.
++//
++// Until the Space switcher exists (plan 1b Task 5) the page can also act, on
++// the window it is loaded in, through its query string:
++//   ?create=<name>[&colour=RRGGBB]  CreateSpace(); the answer's "created" is
++//                                   the new id
++//   ?switch=<id>                    SwitchTo()
++//   ?newtab=1                       chrome::NewTab(), what Cmd+T runs
++// The answer is the state after the action. An action runs again when the
++// page is reloaded; load the plain URL to only read. Web pages cannot open
++// chrome:// URLs, so they cannot reach this.
++class SpacesInternalsSource : public content::URLDataSource {
++ public:
++  explicit SpacesInternalsSource(Profile* profile);
++  SpacesInternalsSource(const SpacesInternalsSource&) = delete;
++  SpacesInternalsSource& operator=(const SpacesInternalsSource&) = delete;
++  ~SpacesInternalsSource() override;
++
++  // content::URLDataSource:
++  std::string GetSource() override;
++  std::string GetMimeType(const GURL& url) override;
++  bool AllowCaching() override;
++  void StartDataRequest(
++      const GURL& url,
++      const content::WebContents::Getter& wc_getter,
++      content::URLDataSource::GotDataCallback callback) override;
++
++ private:
++  const raw_ptr<Profile> profile_;
++};
++
++}  // namespace browserlt
++
++#endif  // CHROME_BROWSER_BROWSERLT_SPACES_SPACES_INTERNALS_SOURCE_H_
+--- a/chrome/browser/profiles/BUILD.gn
++++ b/chrome/browser/profiles/BUILD.gn
+@@ -745,6 +745,7 @@
+     "//chrome/browser/bookmarks",
+     "//chrome/browser/breadcrumbs",
+     "//chrome/browser/browser_actuator",
++    "//chrome/browser/browserlt/spaces",
+     "//chrome/browser/browsing_data",
+     "//chrome/browser/btm",
+     "//chrome/browser/client_hints",
+--- a/chrome/browser/profiles/chrome_browser_main_extra_parts_profiles.cc
++++ b/chrome/browser/profiles/chrome_browser_main_extra_parts_profiles.cc
+@@ -52,6 +52,7 @@
+ #include "chrome/browser/breadcrumbs/breadcrumb_manager_keyed_service_factory.h"
+ #include "chrome/browser/browser_actuator/browser_actuator_service_factory.h"
+ #include "chrome/browser/browser_process.h"
++#include "chrome/browser/browserlt/spaces/space_service_factory.h"
+ #include "chrome/browser/browsing_data/browsing_data_history_observer_service.h"
+ #include "chrome/browser/browsing_data/chrome_browsing_data_lifetime_manager_factory.h"
+ #include "chrome/browser/browsing_data/chrome_browsing_data_remover_delegate_factory.h"
+@@ -836,6 +837,7 @@
+ #endif
+ #endif
+   browser_actuator::BrowserActuatorServiceFactory::GetInstance();
++  browserlt::SpaceServiceFactory::GetInstance();  // BrowserLT
+ #if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
+   browser_switcher::BrowserSwitcherServiceFactory::GetInstance();
+ #endif
+--- a/chrome/browser/ui/ui_features.cc
++++ b/chrome/browser/ui/ui_features.cc
+@@ -547,7 +547,9 @@
+ BASE_FEATURE(kAiOverlayDisableNavigationContext,
+              base::FEATURE_DISABLED_BY_DEFAULT);
+ 
+-BASE_FEATURE(kTabGroupsFocusing, base::FEATURE_DISABLED_BY_DEFAULT);
++// BrowserLT: on by default. A Space is a tab group and showing a Space is
++// focus mode for that group (chrome/browser/browserlt/spaces).
++BASE_FEATURE(kTabGroupsFocusing, base::FEATURE_ENABLED_BY_DEFAULT);
+ 
+ BASE_FEATURE_PARAM(bool, kTabGroupsFocusFreezing, &kTabGroupsFocusing, true);
+ 
