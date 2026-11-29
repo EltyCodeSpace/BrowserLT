@@ -5,7 +5,8 @@
 
 Drives the browser with chromedriver and reads and steers Spaces through the
 debug page chrome://lt-spaces-internals (JSON; ?create=<name>, ?switch=<id>,
-?newtab=1 act on the window the page is in). Pages come from a local server
+?newtab=1, ?pin=<tab index>, ?unpin=<tab index> act on the window the page
+is in). Pages come from a local server
 on 127.0.0.1; nothing else is contacted by the test.
 
 Run 1, fresh profile:
@@ -27,10 +28,23 @@ Run 1, fresh profile:
      and once with Work.
   7. Close every tab of Work: the Space is still listed, without tabs, and
      the window shows Personal again. Switching to Work gives it a new tab.
+  8. Pinned tabs belong to their Space: a tab pinned in Work is an ordinary,
+     hidden tab of Work while Personal is shown and is pinned again, in the
+     same order, when Work is shown; the same for a tab pinned in Personal.
+     Switching away while the pinned tab is the active one works. A Space
+     whose tabs are all pinned stays in focus mode, and keeps a new tab page
+     next to its pinned tabs when it is shown again.
 
 Run 2, fresh profile, --disable-features=TabGroupsFocusing: the page reports
 enabled=false, switching does nothing and the browser stays up (entering
 focus mode with the feature off would crash it on purpose).
+
+Run 3, fresh profile, preference browserlt.spaces.keep_pinned_tabs_awake set
+(off by default): the pinned tab of a Space that is not shown is marked
+"never put to sleep" (the page's auto_discardable is false for it), no other
+tab is, and the mark is gone when its Space is shown again. Run 1 checks that
+without the preference no tab gets the mark. That the mark really keeps a tab
+awake for 15 minutes is not checked here.
 
 Not covered: what switching looks like, Cmd+T as a key press, restart
 (plan 1b Task 4), sleeping tabs (Task 3 Step 4).
@@ -99,12 +113,15 @@ class Checks:
 class Session:
     """One browser started through chromedriver."""
 
-    def __init__(self, base, binary, profile, extra_args=()):
+    def __init__(self, base, binary, profile, extra_args=(), prefs=None):
         self.base = base
-        caps = {"capabilities": {"alwaysMatch": {"goog:chromeOptions": {
+        options = {
             "binary": str(binary),
             "args": [f"--user-data-dir={profile}", "--use-mock-keychain",
-                     "--no-first-run", *extra_args]}}}}
+                     "--no-first-run", *extra_args]}
+        if prefs:
+            options["prefs"] = prefs       # written to the profile before start
+        caps = {"capabilities": {"alwaysMatch": {"goog:chromeOptions": options}}}
         self.sid = call("POST", f"{base}/session", caps)["sessionId"]
         self.url = f"{base}/session/{self.sid}"
 
@@ -364,6 +381,112 @@ def run_spaces(c, s, app, profile, site):
     c.check("Personal kept its tabs", pages(space(st, "Personal"), site) == ["/ext-personal", "/p1"],
             pages(space(st, "Personal"), site))
 
+    # 8. Pinned tabs belong to their Space.
+    def index_of(st, url):
+        return next(i for i, t in enumerate(st["window"]["tabs"]) if t["url"].startswith(url))
+
+    def pinned(st):
+        return [t["url"] for t in st["window"]["tabs"] if t["pinned"]]
+
+    def tab(st, url):
+        return st["window"]["tabs"][index_of(st, url)]
+
+    hw = s.new_handle(personal_handles)       # the tab Work was just given
+    s.go(hw, site + "/w-pin")
+    hd = s.new_tab(hw)                        # Work's debug page tab
+    st = s.state(hd)
+    st = s.state(hd, f"?pin={index_of(st, site + '/w-pin')}")
+    c.need("the pin action ran", st.get("action", {}).get("pinned") is True, st)
+    st = s.state(hd)
+    wgroup = space(st, "Work")["group"]
+    c.check("a tab pinned in Work is pinned, and Work stays in focus mode",
+            pinned(st) == [site + "/w-pin"] and st["window"]["focused_group"] == wgroup != "",
+            st["window"])
+    st = s.state(hd, f"?switch={personal}")
+    st = s.state(h0)
+    pgroup = space(st, "Personal")["group"]
+    c.check("with Personal shown no tab is pinned", pinned(st) == [], pinned(st))
+    c.check("Work's pinned tab is an ordinary tab of Work meanwhile",
+            tab(st, site + "/w-pin")["group"] == wgroup, tab(st, site + "/w-pin"))
+    c.check("by default it may be put to sleep like any tab",
+            st.get("keep_pinned_tabs_awake") is False
+            and all(t.get("auto_discardable") is True for t in st["window"]["tabs"]),
+            st["window"])
+    st = s.state(h0, f"?pin={index_of(st, site + '/p1')}")
+    st = s.state(h0)
+    c.check("a tab pinned in Personal is pinned", pinned(st) == [site + "/p1"], pinned(st))
+    st = s.state(h0, f"?switch={work}")
+    st = s.state(hd)
+    c.check("Work shows its own pinned tab again, and only that one",
+            pinned(st) == [site + "/w-pin"] and st["window"]["active_space"] == work
+            and st["window"]["focused_group"] == space(st, "Work")["group"], st["window"])
+    c.check("Personal's pinned tab is an ordinary tab of Personal meanwhile",
+            tab(st, site + "/p1")["group"] == pgroup, tab(st, site + "/p1"))
+    # Pin Work's only other tab: every tab of Work is pinned now.
+    st = s.state(hd, f"?pin={next(i for i, t in enumerate(st['window']['tabs']) if t['active'])}")
+    st = s.state(hd)
+    w = space(st, "Work")
+    c.check("both tabs of Work are pinned, in the order they were pinned",
+            len(pinned(st)) == 2 and pinned(st)[0] == site + "/w-pin"
+            and pinned(st)[1].startswith(INTERNALS), pinned(st))
+    c.check("a Space whose tabs are all pinned stays shown, in focus mode",
+            st["window"]["active_space"] == work and w["group"] != ""
+            and st["window"]["focused_group"] == w["group"]
+            and all(t["pinned"] or t["group"] == w["group"] or t["group"] == pgroup
+                    for t in st["window"]["tabs"]), st["window"])
+    # Switching away while the active tab is a pinned one (hd).
+    st = s.state(hd, f"?switch={personal}")
+    st = s.state(h0)
+    c.check("Personal shows its pinned tab again, and only that one",
+            pinned(st) == [site + "/p1"] and st["window"]["active_space"] == personal
+            and st["window"]["focused_group"] == space(st, "Personal")["group"], st["window"])
+    st = s.state(h0, f"?switch={work}")
+    st = s.state(hd)
+    w = space(st, "Work")
+    c.check("Work's two pinned tabs are pinned again, in the same order",
+            len(pinned(st)) == 2 and pinned(st)[0] == site + "/w-pin"
+            and pinned(st)[1].startswith(INTERNALS), pinned(st))
+    c.check("Work is shown in focus mode with a tab next to its pinned ones",
+            st["window"]["active_space"] == work and len(w["tabs"]) >= 1
+            and st["window"]["focused_group"] == w["group"], st["window"])
+    st = s.state(hd, f"?unpin={index_of(st, site + '/w-pin')}")
+    st = s.state(hd)
+    c.check("an unpinned tab becomes an ordinary tab of the Space that is shown",
+            len(pinned(st)) == 1 and tab(st, site + "/w-pin")["group"] == space(st, "Work")["group"]
+            and st["window"]["focused_group"] == space(st, "Work")["group"], st["window"])
+
+
+def run_keep_awake(c, s, site):
+    h0 = s.handles()[0]
+    st = s.state(h0)
+    c.need("the preference is on", st.get("keep_pinned_tabs_awake") is True, st)
+    personal = st["spaces"][0]["id"]
+    st = s.state(h0, "?create=Work")
+    work = st["action"]["created"]
+    known = set(s.handles())
+    s.state(h0, f"?switch={work}")
+    hw = s.new_handle(known)
+    s.go(hw, site + "/w-pin")
+    hd = s.new_tab(hw)
+    s.go(hd, site + "/w-plain")
+    hd2 = s.new_tab(hw)
+    st = s.state(hd2)
+    url = site + "/w-pin"
+    st = s.state(hd2, f"?pin={next(i for i, t in enumerate(st['window']['tabs']) if t['url'] == url)}")
+    st = s.state(hd2)
+    c.check("while its Space is shown a pinned tab carries no mark",
+            all(t.get("auto_discardable") is True for t in st["window"]["tabs"]), st["window"])
+    s.state(hd2, f"?switch={personal}")
+    st = s.state(h0)
+    marked = [t["url"] for t in st["window"]["tabs"] if t.get("auto_discardable") is False]
+    c.check("the pinned tab of the hidden Space is marked never-sleep, and only that tab",
+            marked == [url] and not any(t["pinned"] for t in st["window"]["tabs"]), st["window"])
+    s.state(h0, f"?switch={work}")
+    st = s.state(hd2)
+    c.check("shown again it is pinned and the mark is gone",
+            [t["url"] for t in st["window"]["tabs"] if t["pinned"]] == [url]
+            and all(t.get("auto_discardable") is True for t in st["window"]["tabs"]), st["window"])
+
 
 def run_feature_off(c, s):
     h0 = s.handles()[0]
@@ -392,7 +515,7 @@ def main(argv):
         return 2
 
     work = pathlib.Path(tempfile.mkdtemp(prefix="browserlt-spaces-"))
-    profiles = [work / "profile1", work / "profile2"]
+    profiles = [work / "profile1", work / "profile2", work / "profile3"]
     driver_proc = None
     server = None
     c = Checks()
@@ -421,12 +544,16 @@ def main(argv):
         time.sleep(2)
         base = f"http://127.0.0.1:{dport}"
 
-        for number, (profile, extra, run) in enumerate((
-                (profiles[0], (), lambda s: run_spaces(c, s, app, profiles[0], site)),
-                (profiles[1], ("--disable-features=TabGroupsFocusing",), lambda s: run_feature_off(c, s)),
+        awake = {"browserlt.spaces.keep_pinned_tabs_awake": True}
+        for number, (profile, extra, prefs, run) in enumerate((
+                (profiles[0], (), None, lambda s: run_spaces(c, s, app, profiles[0], site)),
+                (profiles[1], ("--disable-features=TabGroupsFocusing",), None,
+                 lambda s: run_feature_off(c, s)),
+                (profiles[2], (), awake, lambda s: run_keep_awake(c, s, site)),
         ), start=1):
-            print(f"-- run {number}" + (f" ({' '.join(extra)})" if extra else ""))
-            s = Session(base, binary, profile, extra)
+            print(f"-- run {number}" + (f" ({' '.join(extra)})" if extra else "")
+                  + (f" (preferences {prefs})" if prefs else ""))
+            s = Session(base, binary, profile, extra, prefs)
             try:
                 run(s)
             except Failed:

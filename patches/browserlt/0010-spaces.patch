@@ -25,6 +25,7 @@
 #      ?create=<name>[&colour=RRGGBB]   CreateSpace(); "action.created" = id
 #      ?switch=<id>                     SwitchTo() on the page's window
 #      ?newtab=1                        chrome::NewTab(), what Cmd+T runs
+#      ?pin=<n> / ?unpin=<n>            pins or unpins tab n of the window
 #    An action runs again on reload, and the tab it was typed into keeps the
 #    action URL: when that tab is loaded again later (reload, or woken after
 #    Memory Saver put it to sleep) the action runs again. Web pages cannot
@@ -68,7 +69,9 @@
 #    Space's group shows that Space; an active tab in no group is moved into
 #    the shown Space (with every other ungrouped tab); focus mode that was
 #    left (unfocus button, swipe past the last group) is entered again. A
-#    pinned active tab and a tab in a group the user made are left alone.
+#    tab in a group the user made is left alone, and so is the window while
+#    such a group is in focus mode. For a pinned active tab see "Pinned tabs
+#    per Space" below.
 #  - A Space without tabs has no group (Chromium removes a group with its last
 #    tab, tab_strip_model.cc:5189-5197, and EnterFocusMode() CHECKs that the
 #    group has tabs, :2238). Showing such a Space opens a new tab page in it.
@@ -82,9 +85,40 @@
 #    (kLastTabClosed), and the service then shows the Space of the tab that
 #    became active. Task 4 Step 2 ("shows an empty state") needs either a
 #    placeholder tab or a change inside TabStripModel.
-#  - Pinned tabs are in no Space: focus mode shows them in every Space
-#    (tab_strip_model_selection_state.cc:60). The spec wants pinned tabs per
-#    Space.
+#  - Pinned tabs per Space (the owner's choice, 2026-11-29) are not done by
+#    changing focus mode, which shows every pinned tab in every Space
+#    (tab_strip_model_selection_state.cc:60; six callers and the pinned tab
+#    container would need to know about Spaces). The service does it in its
+#    own files instead: the pinned tabs on screen belong to the Space that is
+#    shown. When another Space is shown they are unpinned into their Space's
+#    group (hidden with its other tabs) and remembered by tab handle; when
+#    their Space is shown again they are pinned again in the same order
+#    (StashPins/RestorePins). Consequences:
+#     - While its Space is not shown a pinned tab is an ordinary tab: Memory
+#       Saver may put it to sleep after 15 minutes (pinned tabs are exempt,
+#       discard_eligibility_policy.cc:412; these are not pinned then). The
+#       plan (1b, point 4) says pinned tabs must not sleep; the owner
+#       decided on 2026-11-29 to let them sleep while their Space is hidden,
+#       and to give people the choice: profile preference
+#       browserlt.spaces.keep_pinned_tabs_awake (off by default, registered
+#       by the service factory). When on, the service sets Chromium's
+#       per-tab "not auto discardable" property (the one behind the
+#       extensions API tabs.update({autoDiscardable})) on the remembered
+#       pinned tabs and clears it when their Space is shown, the preference
+#       goes off, or the tab is no longer remembered (UpdateKeepAwake). It
+#       only clears what it set. No switch in the settings yet (Task 5): the
+#       preference can only be set in the profile's Preferences file. Tabs
+#       outside the focused group may still be frozen
+#       (TabGroupsFocusFreezing); the property is about discarding only.
+#     - Which tabs were pinned in a Space that is not shown is in memory
+#       only. After a restart they come back unpinned. Task 4.
+#     - A group needs a tab, and pinning takes a tab out of its group. A
+#       Space whose tabs are all pinned therefore keeps one new tab page
+#       next to them (opened in the background).
+#     - With a pinned tab active the service used to leave the window alone.
+#       It now keeps focus mode on the shown Space and activates the pinned
+#       tab again (KeepFocusFromPinnedTab), and moves ungrouped tabs (a tab
+#       just unpinned) into the shown Space.
 #  - One group per Space, and a group lives in one window. So Spaces work in
 #    one window at a time: the first one SwitchTo() was called for. In any
 #    other window SwitchTo() does nothing until that window is closed.
@@ -106,6 +140,23 @@
 #  there are groups (vertical_tab_strip_focus_swipe_controller.cc), and tabs
 #  outside a focused group may be frozen (TabGroupsFocusFreezing, on).
 # Verified on 2026-11-28, macOS 27.2.1, Apple Silicon, build/LT Browser-test.app:
+#  - 2026-11-29, pinned tabs per Space, on the app in out/Default (the copy in
+#    build/ was in use): tests/spaces/spaces_macos.py PASS four times (52
+#    checks). New: a tab pinned in Work is an ordinary tab of Work while
+#    Personal is shown and pinned again when Work is; the same for Personal;
+#    two pinned tabs keep their order; switching away with a pinned tab
+#    active; a Space with only pinned tabs stays in focus mode and gets a new
+#    tab page; an unpinned tab joins the shown Space. Not run again that day:
+#    the adblock, extension and phone-home tests. Not covered: DeleteSpace
+#    with remembered pinned tabs, pinning by the tab menu or by dragging,
+#    what the switch looks like (tabs are unpinned and pinned in view).
+#    Later that day, with the preference: PASS twice (57 checks). New: the
+#    debug page reports "keep_pinned_tabs_awake" and per tab
+#    "auto_discardable"; preference off, no tab is marked; preference on
+#    (run 3), only the pinned tab of the hidden Space is marked and the mark
+#    is gone when its Space is shown. NOT checked: that a marked tab really
+#    stays awake past 15 minutes (belongs in the 16-minute test, Task 3
+#    Step 4), and switching the preference while the browser runs.
 #  - tests/spaces/spaces_macos.py: PASS twice (39 checks, exit 0). Covers: fresh
 #    profile has only Personal and an untouched window; create and switch;
 #    tabs made by chromedriver, by chrome::NewTab() and by window.open() join
@@ -132,7 +183,7 @@
 #  - Sleeping tabs with two Spaces (Task 3 Step 4, the 16-minute test).
 --- /dev/null
 +++ b/chrome/browser/browserlt/spaces/BUILD.gn
-@@ -0,0 +1,63 @@
+@@ -0,0 +1,66 @@
 +# This Source Code Form is subject to the terms of the Mozilla Public
 +# License, v. 2.0. If a copy of the MPL was not distributed with this
 +# file, You can obtain one at https://mozilla.org/MPL/2.0/.
@@ -167,6 +218,9 @@
 +    "//chrome/browser/ui/tabs:tab_group",
 +    "//chrome/browser/ui/tabs:tab_strip",
 +    "//chrome/common:constants",
++    "//components/performance_manager",
++    "//components/pref_registry",
++    "//components/prefs",
 +    "//components/tabs:public",
 +    "//net",
 +    "//ui/gfx/range",
@@ -198,7 +252,7 @@
 +}
 --- /dev/null
 +++ b/chrome/browser/browserlt/spaces/space_service.cc
-@@ -0,0 +1,343 @@
+@@ -0,0 +1,554 @@
 +// This Source Code Form is subject to the terms of the Mozilla Public
 +// License, v. 2.0. If a copy of the MPL was not distributed with this
 +// file, You can obtain one at https://mozilla.org/MPL/2.0/.
@@ -212,6 +266,7 @@
 +#include "base/callback_list.h"
 +#include "base/feature_list.h"
 +#include "base/functional/bind.h"
++#include "base/functional/callback_helpers.h"
 +#include "base/location.h"
 +#include "base/task/sequenced_task_runner.h"
 +#include "chrome/browser/browserlt/sidebar_style.h"
@@ -224,6 +279,8 @@
 +#include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
 +#include "chrome/browser/ui/ui_features.h"
 +#include "chrome/common/webui_url_constants.h"
++#include "components/performance_manager/public/decorators/page_live_state_decorator.h"
++#include "components/prefs/pref_service.h"
 +#include "components/tab_groups/tab_group_visual_data.h"
 +#include "components/tabs/public/tab_group.h"
 +#include "components/tabs/public/tab_interface.h"
@@ -295,6 +352,10 @@
 +                     tab_groups::TabGroupId::CreateEmpty()});
 +  content::URLDataSource::Add(
 +      profile, std::make_unique<SpacesInternalsSource>(profile));
++  pref_registrar_.Init(profile->GetPrefs());
++  pref_registrar_.Add(kKeepPinnedTabsAwakePref,
++                      base::BindRepeating(&SpaceService::UpdateKeepAwake,
++                                          base::Unretained(this)));
 +}
 +
 +SpaceService::~SpaceService() = default;
@@ -331,6 +392,9 @@
 +  }
 +  const Space doomed = *it;
 +  spaces_.erase(it);
++  // Its remembered pinned tabs go to the first Space with its other tabs.
++  std::vector<tabs::TabHandle> orphans = std::move(stashed_pins_[id]);
++  stashed_pins_.erase(id);
 +  if (!window_) {
 +    return;
 +  }
@@ -351,10 +415,18 @@
 +      UpdateGroupTitle(first);
 +    }
 +  }
++  std::vector<tabs::TabHandle>& first_pins = stashed_pins_[first.id];
++  first_pins.insert(first_pins.end(), orphans.begin(), orphans.end());
 +  if (window_->active == id) {
++    // The pinned tabs on screen were the deleted Space's; they stay pinned
++    // and are the first Space's from now on.
 +    window_->active = first.id;
 +  }
 +  FocusActiveSpace();
++  if (window_->active == first.id) {
++    RestorePins(first);
++  }
++  UpdateKeepAwake();
 +}
 +
 +void SpaceService::SwitchTo(BrowserWindowInterface* window, SpaceId id) {
@@ -363,6 +435,10 @@
 +  }
 +  TabStripModel* const tab_strip = model();
 +  Space* const space = Find(id);
++  Space* const old = window_->active == id ? nullptr : Find(window_->active);
++  if (old) {
++    StashPins(*old);
++  }
 +  if (!HasTabs(*space)) {
 +    // A Space without tabs cannot be shown: a group without tabs does not
 +    // exist, and a window always has an active tab. Give it a new tab page.
@@ -375,6 +451,9 @@
 +    if (tab_strip->count() != count + 1 ||
 +        tab_strip->active_index() == TabStripModel::kNoTab) {
 +      FocusActiveSpace();
++      if (old) {
++        RestorePins(*old);
++      }
 +      return;
 +    }
 +    space->group = tab_strip->AddToNewGroup({tab_strip->active_index()});
@@ -382,6 +461,7 @@
 +  }
 +  window_->active = id;
 +  FocusActiveSpace();
++  RestorePins(*space);
 +}
 +
 +SpaceId SpaceService::GetActiveSpace(BrowserWindowInterface* window) const {
@@ -409,6 +489,9 @@
 +
 +void SpaceService::Shutdown() {
 +  weak_factory_.InvalidateWeakPtrs();
++  pref_registrar_.RemoveAll();
++  stashed_pins_.clear();
++  kept_awake_.clear();
 +  window_.reset();
 +}
 +
@@ -456,6 +539,8 @@
 +  // until they are shown in another window.
 +  if (ShowsSpaces(window)) {
 +    window_.reset();
++    stashed_pins_.clear();
++    kept_awake_.clear();
 +  }
 +}
 +
@@ -523,28 +608,208 @@
 +      tab_strip->empty() || tab_strip->closing_all()) {
 +    return;
 +  }
-+  const tabs::TabInterface* const active = tab_strip->GetActiveTab();
-+  // A pinned tab belongs to no Space. Entering focus mode from it would
-+  // activate another tab, so the window is left as it is.
-+  if (!active || active->IsPinned()) {
++  tabs::TabInterface* const active = tab_strip->GetActiveTab();
++  if (!active) {
++    return;
++  }
++  // A pinned tab belongs to the Space that is shown.
++  if (active->IsPinned()) {
++    KeepFocusFromPinnedTab(active);
 +    return;
 +  }
 +  if (const std::optional<tab_groups::TabGroupId> group = active->GetGroup()) {
-+    const Space* const space = FindByGroup(*group);
++    Space* const space = FindByGroup(*group);
 +    if (!space) {
 +      return;  // A group the user made: not ours to change.
 +    }
-+    window_->active = space->id;
++    if (space->id != window_->active) {
++      // Another Space came into view without SwitchTo() (a tab of it was
++      // activated, or the focus was moved to its group).
++      if (Space* const old = Find(window_->active)) {
++        StashPins(*old);
++      }
++      window_->active = space->id;
++      FocusActiveSpace();
++      RestorePins(*space);
++      return;
++    }
 +  } else if (Space* const space = Find(window_->active)) {
 +    MoveUngroupedTabsInto(*space);
 +  }
 +  FocusActiveSpace();
 +}
 +
++void SpaceService::StashPins(Space& space) {
++  TabStripModel* const tab_strip = model();
++  std::vector<tabs::TabHandle>& pins = stashed_pins_[space.id];
++  pins.clear();
++  const int pinned = tab_strip->IndexOfFirstNonPinnedTab();
++  if (pinned == 0) {
++    return;
++  }
++  base::ScopedClosureRunner update(base::BindOnce(
++      &SpaceService::UpdateKeepAwake, base::Unretained(this)));
++  for (int i = 0; i < pinned; ++i) {
++    pins.push_back(tab_strip->GetTabAtIndex(i)->GetHandle());
++  }
++  // The last pinned tab first: it then stays where it is, so the tabs keep
++  // their order. Unpinning the active tab leaves focus mode; the caller
++  // enters it again for the Space it shows next.
++  for (int left = tab_strip->IndexOfFirstNonPinnedTab(); left > 0;
++       left = tab_strip->IndexOfFirstNonPinnedTab()) {
++    tab_strip->SetTabPinned(left - 1, false);
++    if (tab_strip->IndexOfFirstNonPinnedTab() >= left) {
++      break;  // Could not be unpinned; do not loop for ever.
++    }
++  }
++  std::vector<int> indices;
++  for (const tabs::TabHandle& handle : pins) {
++    const tabs::TabInterface* const tab = handle.Get();
++    const int index =
++        tab ? tab_strip->GetIndexOfTab(tab) : TabStripModel::kNoTab;
++    if (index != TabStripModel::kNoTab && !tab->IsPinned() &&
++        !tab->GetGroup()) {
++      indices.push_back(index);
++    }
++  }
++  if (indices.empty()) {
++    return;
++  }
++  std::ranges::sort(indices);
++  if (HasTabs(space)) {
++    tab_strip->AddToExistingGroup(indices, space.group, /*add_to_end=*/false);
++  } else {
++    space.group = tab_strip->AddToNewGroup(indices);
++    UpdateGroupTitle(space);
++  }
++}
++
++void SpaceService::RestorePins(Space& space) {
++  const auto it = stashed_pins_.find(space.id);
++  if (it == stashed_pins_.end()) {
++    return;
++  }
++  const std::vector<tabs::TabHandle> pins = std::move(it->second);
++  stashed_pins_.erase(it);
++  base::ScopedClosureRunner update(base::BindOnce(
++      &SpaceService::UpdateKeepAwake, base::Unretained(this)));
++  TabStripModel* const tab_strip = model();
++  if (!HasTabs(space) || tab_strip->GetFocusedGroup() != space.group) {
++    return;
++  }
++  // Only the tabs that are still there and still in this Space.
++  std::vector<tabs::TabInterface*> tabs;
++  for (const tabs::TabHandle& handle : pins) {
++    tabs::TabInterface* const tab = handle.Get();
++    if (tab && tab_strip->GetIndexOfTab(tab) != TabStripModel::kNoTab &&
++        !tab->IsPinned() && tab->GetGroup() == space.group) {
++      tabs.push_back(tab);
++    }
++  }
++  if (tabs.empty()) {
++    return;
++  }
++  if (static_cast<size_t>(tab_strip->group_model()
++                              ->GetTabGroup(space.group)
++                              ->tab_count()) == tabs.size()) {
++    // Every tab of the Space was pinned. Pinning takes a tab out of its
++    // group, and a group without tabs does not exist, so the Space gets a
++    // new tab page (it joins the group that is in focus mode).
++    const int count = tab_strip->count();
++    chrome::AddTabAt(window_->window(), GURL(chrome::kChromeUINewTabURL),
++                     /*index=*/-1, /*foreground=*/false);
++    if (tab_strip->count() != count + 1 || !HasTabs(space) ||
++        static_cast<size_t>(tab_strip->group_model()
++                                ->GetTabGroup(space.group)
++                                ->tab_count()) <= tabs.size()) {
++      return;  // No new tab: better unpinned than a Space that is gone.
++    }
++  }
++  // In order: a newly pinned tab goes behind the tabs pinned before it.
++  for (tabs::TabInterface* const tab : tabs) {
++    const int index = tab_strip->GetIndexOfTab(tab);
++    if (index != TabStripModel::kNoTab) {
++      tab_strip->SetTabPinned(index, true);
++    }
++  }
++}
++
++void SpaceService::KeepFocusFromPinnedTab(tabs::TabInterface* pinned_tab) {
++  Space* const space = Find(window_->active);
++  TabStripModel* const tab_strip = model();
++  if (!space) {
++    return;
++  }
++  if (const std::optional<tab_groups::TabGroupId> focused =
++          tab_strip->GetFocusedGroup();
++      focused && !FindByGroup(*focused)) {
++    return;  // A group the user made is in focus mode: not ours to change.
++  }
++  // A tab that was just unpinned, for one: it is in no group, and focus mode
++  // would hide it.
++  MoveUngroupedTabsInto(*space);
++  if (HasTabs(*space) && tab_strip->GetFocusedGroup() == space->group) {
++    return;
++  }
++  if (!HasTabs(*space)) {
++    // Every tab of the Space is pinned. Without a group there is no focus
++    // mode and the tabs of the other Spaces would show.
++    tab_strip->ExitFocusMode();
++    const int count = tab_strip->count();
++    chrome::AddTabAt(window_->window(), GURL(chrome::kChromeUINewTabURL),
++                     /*index=*/count, /*foreground=*/false);
++    if (tab_strip->count() != count + 1 || tab_strip->IsTabPinned(count) ||
++        tab_strip->GetTabGroupForTab(count)) {
++      return;
++    }
++    space->group = tab_strip->AddToNewGroup({count});
++    UpdateGroupTitle(*space);
++  }
++  // Entering focus mode activates a tab of the group; go back to the pinned
++  // tab, which focus mode keeps in view.
++  FocusActiveSpace();
++  const int index = tab_strip->GetIndexOfTab(pinned_tab);
++  if (index != TabStripModel::kNoTab && tab_strip->active_index() != index) {
++    tab_strip->ActivateTabAt(index);
++  }
++}
++
++void SpaceService::UpdateKeepAwake() {
++  using performance_manager::PageLiveStateDecorator;
++  std::vector<tabs::TabHandle> wanted;
++  if (profile_->GetPrefs()->GetBoolean(kKeepPinnedTabsAwakePref)) {
++    for (const auto& [id, pins] : stashed_pins_) {
++      wanted.insert(wanted.end(), pins.begin(), pins.end());
++    }
++  }
++  std::vector<tabs::TabHandle> marked;
++  for (const tabs::TabHandle& handle : kept_awake_) {
++    tabs::TabInterface* const tab = handle.Get();
++    if (!tab) {
++      continue;
++    }
++    if (std::ranges::contains(wanted, handle)) {
++      marked.push_back(handle);
++    } else {
++      PageLiveStateDecorator::SetIsAutoDiscardable(tab->GetContents(), true);
++    }
++  }
++  for (const tabs::TabHandle& handle : wanted) {
++    tabs::TabInterface* const tab = handle.Get();
++    // A tab that already carries the mark got it from an extension.
++    if (tab && !std::ranges::contains(marked, handle) &&
++        PageLiveStateDecorator::IsAutoDiscardable(tab->GetContents())) {
++      PageLiveStateDecorator::SetIsAutoDiscardable(tab->GetContents(), false);
++      marked.push_back(handle);
++    }
++  }
++  kept_awake_ = std::move(marked);
++}
++
 +}  // namespace browserlt
 --- /dev/null
 +++ b/chrome/browser/browserlt/spaces/space_service.h
-@@ -0,0 +1,147 @@
+@@ -0,0 +1,178 @@
 +// This Source Code Form is subject to the terms of the Mozilla Public
 +// License, v. 2.0. If a copy of the MPL was not distributed with this
 +// file, You can obtain one at https://mozilla.org/MPL/2.0/.
@@ -552,6 +817,7 @@
 +#ifndef CHROME_BROWSER_BROWSERLT_SPACES_SPACE_SERVICE_H_
 +#define CHROME_BROWSER_BROWSERLT_SPACES_SPACE_SERVICE_H_
 +
++#include <map>
 +#include <memory>
 +#include <string>
 +#include <vector>
@@ -559,16 +825,15 @@
 +#include "base/memory/raw_ptr.h"
 +#include "base/memory/weak_ptr.h"
 +#include "components/keyed_service/core/keyed_service.h"
++#include "components/prefs/pref_change_registrar.h"
 +#include "components/tab_groups/tab_group_id.h"
++#include "components/tabs/public/tab_interface.h"
 +#include "third_party/skia/include/core/SkColor.h"
 +
 +class BrowserWindowInterface;
 +class Profile;
 +class TabStripModel;
 +
-+namespace tabs {
-+class TabInterface;
-+}  // namespace tabs
 +
 +namespace browserlt {
 +
@@ -578,6 +843,12 @@
 +// A Space: a named, coloured set of tabs. Its tabs are one Chromium tab
 +// group; showing a Space is entering that group's focus mode, which hides
 +// every other unpinned tab of the window.
++// Profile preference, off by default: when on, the pinned tabs of a Space
++// that is not shown are not put to sleep by Memory Saver. There is no switch
++// for it in the settings yet (plan 1b Task 5).
++inline constexpr char kKeepPinnedTabsAwakePref[] =
++    "browserlt.spaces.keep_pinned_tabs_awake";
++
 +struct Space {
 +  SpaceId id;
 +  std::u16string name;
@@ -600,7 +871,9 @@
 +//    other way (the unfocus button, a tab from another Space being activated,
 +//    a Space's last tab closing), the service puts the window back into the
 +//    Space of the active tab on the next turn of the message loop.
-+//  - Pinned tabs are not part of any Space; focus mode shows them in all.
++//  - Pinned tabs belong to the Space that is shown when they are pinned.
++//    While their Space is not shown they are ordinary, hidden tabs of it
++//    (and so can sleep like any tab); they are pinned again when it is shown.
 +//  - Tab groups the user made are not Spaces. They are hidden while a Space
 +//    is shown and left alone.
 +class SpaceService : public KeyedService {
@@ -673,6 +946,24 @@
 +  // Enters focus mode for the active Space, when it has tabs.
 +  void FocusActiveSpace();
 +
++  // Pinned tabs belong to the Space that is shown, but Chromium shows a
++  // pinned tab whatever group is in focus mode. So when `space` stops being
++  // shown its pinned tabs are unpinned into its group (hidden with the rest)
++  // and remembered, and RestorePins() pins them again, in the same order,
++  // when it is shown again. RestorePins() expects `space` to be in focus
++  // mode already.
++  void StashPins(Space& space);
++  void RestorePins(Space& space);
++  // The active tab is pinned: keeps the window in focus mode on the shown
++  // Space without taking the pinned tab out of view. A Space whose tabs are
++  // all pinned gets a new tab page, because a group needs a tab.
++  void KeepFocusFromPinnedTab(tabs::TabInterface* pinned_tab);
++  // Marks the remembered pinned tabs "not to be put to sleep" when
++  // kKeepPinnedTabsAwakePref is on, and takes the mark off the tabs that are
++  // no longer remembered or when the preference is off. Only tabs this
++  // service marked are unmarked, so a mark set by an extension stays.
++  void UpdateKeepAwake();
++
 +  // Called (through Window) for every change of the tab strip. The model
 +  // must not be changed from inside its own notification, so the work is
 +  // done in Reconcile(), posted.
@@ -683,6 +974,11 @@
 +
 +  const raw_ptr<Profile> profile_;
 +  std::vector<Space> spaces_;
++  // The pinned tabs of the Spaces that are not shown. See StashPins().
++  std::map<SpaceId, std::vector<tabs::TabHandle>> stashed_pins_;
++  // The tabs UpdateKeepAwake() marked.
++  std::vector<tabs::TabHandle> kept_awake_;
++  PrefChangeRegistrar pref_registrar_;
 +  SpaceId next_id_ = 1;
 +  // The window that shows Spaces; null until the first SwitchTo().
 +  std::unique_ptr<Window> window_;
@@ -694,7 +990,7 @@
 +#endif  // CHROME_BROWSER_BROWSERLT_SPACES_SPACE_SERVICE_H_
 --- /dev/null
 +++ b/chrome/browser/browserlt/spaces/space_service_factory.cc
-@@ -0,0 +1,43 @@
+@@ -0,0 +1,49 @@
 +// This Source Code Form is subject to the terms of the Mozilla Public
 +// License, v. 2.0. If a copy of the MPL was not distributed with this
 +// file, You can obtain one at https://mozilla.org/MPL/2.0/.
@@ -703,6 +999,7 @@
 +
 +#include "chrome/browser/browserlt/spaces/space_service.h"
 +#include "chrome/browser/profiles/profile.h"
++#include "components/pref_registry/pref_registry_syncable.h"
 +
 +namespace browserlt {
 +
@@ -737,10 +1034,15 @@
 +  return true;
 +}
 +
++void SpaceServiceFactory::RegisterProfilePrefs(
++    user_prefs::PrefRegistrySyncable* registry) {
++  registry->RegisterBooleanPref(kKeepPinnedTabsAwakePref, false);
++}
++
 +}  // namespace browserlt
 --- /dev/null
 +++ b/chrome/browser/browserlt/spaces/space_service_factory.h
-@@ -0,0 +1,42 @@
+@@ -0,0 +1,44 @@
 +// This Source Code Form is subject to the terms of the Mozilla Public
 +// License, v. 2.0. If a copy of the MPL was not distributed with this
 +// file, You can obtain one at https://mozilla.org/MPL/2.0/.
@@ -778,6 +1080,8 @@
 +  // Created with the profile, so the debug page chrome://lt-spaces-internals
 +  // (which the service registers) is there from the start.
 +  bool ServiceIsCreatedWithBrowserContext() const override;
++  void RegisterProfilePrefs(
++      user_prefs::PrefRegistrySyncable* registry) override;
 +};
 +
 +}  // namespace browserlt
@@ -983,7 +1287,7 @@
 +}  // namespace browserlt
 --- /dev/null
 +++ b/chrome/browser/browserlt/spaces/spaces_internals_source.cc
-@@ -0,0 +1,164 @@
+@@ -0,0 +1,182 @@
 +// This Source Code Form is subject to the terms of the Mozilla Public
 +// License, v. 2.0. If a copy of the MPL was not distributed with this
 +// file, You can obtain one at https://mozilla.org/MPL/2.0/.
@@ -1007,6 +1311,8 @@
 +#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 +#include "chrome/browser/ui/tabs/tab_enums.h"
 +#include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "components/performance_manager/public/decorators/page_live_state_decorator.h"
++#include "components/prefs/pref_service.h"
 +#include "components/tabs/public/tab_interface.h"
 +#include "content/public/browser/browser_thread.h"
 +#include "content/public/browser/web_contents.h"
@@ -1055,6 +1361,16 @@
 +      chrome::NewTab(window, NewTabTypes::kNewTabCommand);
 +    }
 +    action.Set("newtab", window != nullptr);
++  } else if (const bool pin = net::GetValueForKeyInQuery(url, "pin", &value);
++             pin || net::GetValueForKeyInQuery(url, "unpin", &value)) {
++    // Sets the state, so that running again on reload changes nothing.
++    int index = -1;
++    const bool valid = window && base::StringToInt(value, &index) &&
++                       window->GetTabStripModel()->ContainsIndex(index);
++    if (valid) {
++      window->GetTabStripModel()->SetTabPinned(index, pin);
++    }
++    action.Set(pin ? "pinned" : "unpinned", valid);
 +  }
 +  return action;
 +}
@@ -1086,6 +1402,8 @@
 +
 +  base::DictValue answer;
 +  answer.Set("enabled", SpaceService::IsEnabled());
++  answer.Set("keep_pinned_tabs_awake",
++             profile_->GetPrefs()->GetBoolean(kKeepPinnedTabsAwakePref));
 +  SpaceService* const service = SpaceServiceFactory::GetForProfile(profile_);
 +  if (service) {
 +    content::WebContents* const contents = wc_getter.Run();
@@ -1133,6 +1451,10 @@
 +        const std::optional<tab_groups::TabGroupId> group = tab->GetGroup();
 +        base::DictValue tab_dict = DescribeTab(tab_strip, tab);
 +        tab_dict.Set("pinned", tab->IsPinned());
++        // False: Memory Saver will not put this tab to sleep.
++        tab_dict.Set("auto_discardable",
++                     performance_manager::PageLiveStateDecorator::
++                         IsAutoDiscardable(tab->GetContents()));
 +        tab_dict.Set("group", group ? group->ToString() : std::string());
 +        tab_list.Append(std::move(tab_dict));
 +      }
