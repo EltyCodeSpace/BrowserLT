@@ -9,8 +9,8 @@
 #  - space_service.{h,cc}: browserlt::SpaceService (KeyedService) with
 #    GetSpaces, CreateSpace, RenameSpace, DeleteSpace, SwitchTo, GetActiveSpace
 #    and struct Space { id, name, colour, group }. The first Space, "Personal",
-#    exists from the start and cannot be deleted. In memory only (Task 4 stores
-#    Spaces).
+#    exists from the start and cannot be deleted. Stored in preferences, see
+#    "Restart" below.
 #  - space_service_factory.{h,cc}: one service per regular profile, created
 #    with the profile. None for incognito and guest.
 #  - spaces_internals_source.{h,cc}: chrome://lt-spaces-internals, a plain data
@@ -26,14 +26,23 @@
 #      ?switch=<id>                     SwitchTo() on the page's window
 #      ?newtab=1                        chrome::NewTab(), what Cmd+T runs
 #      ?pin=<n> / ?unpin=<n>            pins or unpins tab n of the window
+#      ?restore=1                       SessionRestore::RestoreSessionAfterCrash,
+#                                       what the "Restore" button runs
+#      ?command=<id>                    runs one of the commands that move
+#                                       between Spaces (patch 0012), no other
 #    An action runs again on reload, and the tab it was typed into keeps the
 #    action URL: when that tab is loaded again later (reload, or woken after
 #    Memory Saver put it to sleep) the action runs again. Web pages cannot
 #    open chrome:// URLs; another app can (tried: open -g -a <app>
 #    "chrome://lt-spaces-internals/?create=FromOutside" created a Space),
 #    which lets it create and switch Spaces and open a tab, nothing else.
-#    Delete and rename have no action. Remove the actions, or put them behind
-#    a switch, once Task 5 gives people a real control.
+#    Delete and rename have no action. Remove the actions (?restore=1 too),
+#    or put them behind a switch, once Task 5 gives people a real control.
+#    Until then: ?create=<name> does nothing when a Space with that name
+#    exists (Spaces are stored, and the action would add one on every
+#    restore), but a tab left on ?switch=<id> switches again when session
+#    restore loads it. Close such a tab, or go elsewhere in it, before
+#    quitting.
 #  - space_service_unittest.cc: FirstUseCreatesPersonal,
 #    CreateAndSwitchFocusesGroup, NewTabJoinsActiveSpace,
 #    DeleteMovesTabsToFirstSpace, PersonalCannotBeDeleted,
@@ -57,8 +66,9 @@
 #  Tabs that arrive another way (reopen closed tab, a tab dragged in) are
 #  handled by the service, below.
 # How it behaves:
-#  - Nothing happens to a window until SwitchTo() is called for it, and only
-#    the debug page calls it. A browser that never opens that page with
+#  - Nothing happens to a window until SwitchTo() is called for it (only the
+#    debug page calls it) or until session restore brings back a window that
+#    showed Spaces. A browser that never opens that page with
 #    ?switch= behaves as before, apart from focus mode itself now being on
 #    (see "Side effects").
 #  - The first SwitchTo() takes the window into use: its unpinned tabs that
@@ -120,7 +130,8 @@
 #       tab again (KeepFocusFromPinnedTab), and moves ungrouped tabs (a tab
 #       just unpinned) into the shown Space.
 #  - One group per Space, and a group lives in one window. So Spaces work in
-#    one window at a time: the first one SwitchTo() was called for. In any
+#    one window at a time: the first one SwitchTo() was called for, or the
+#    one session restore brought back. In any
 #    other window SwitchTo() does nothing until that window is closed.
 #  - A Space's colour is stored but not shown: tab groups take one of nine
 #    fixed colours (Chromium picks the next free one), and in focus mode the
@@ -129,11 +140,38 @@
 #    name.
 #  - Tab groups the user made are not Spaces. They are hidden while a Space is
 #    shown; Cmd+Ctrl+X / Cmd+Ctrl+Z and the sidebar swipe still reach them.
-#  - Nothing is stored. After a restart with session restore the groups come
-#    back, and Chromium enters focus mode again for the group that was focused
-#    (session_restore.cc:1239-1262), but the service knows no Space but
-#    Personal: the window is an ordinary window in focus mode on a group named
-#    after the old Space. Task 4. Not tested.
+#  - Restart (plan 1b Task 4, 2026-11-29). The Spaces are stored in profile
+#    preferences (registered by the service factory, not in browserlt_prefs
+#    as the plan said, and not under the name "browserlt.spaces", which is
+#    already the parent of the other keys): browserlt.spaces.list (id, name,
+#    colour, and per Space the tab group's colour and the places in the group
+#    of the pinned tabs that were put away), browserlt.spaces.active and
+#    browserlt.spaces.in_use. The tabs themselves are Chromium's session.
+#    The plan wanted the saved tab groups service for them; not used: session
+#    restore already brings groups, titles, colours, pinned state and the
+#    focused group back, and whether that service works in this build is
+#    unknown.
+#    Session restore gives every group a new id (session_restore.cc, "Relabel
+#    group IDs"), so after a restore (SessionRestore's restored callback) each
+#    Space takes the first group in tab strip order whose title is its name
+#    and whose colour is the stored one. Consequences:
+#     - Two Spaces with the same name and group colour are told apart only by
+#       their order in the tab strip. A group the user made with a Space's
+#       name and colour can be taken for that Space when the Space's own
+#       group is gone.
+#     - The pinned tabs that were put away are found by their place in the
+#       group. If the stored places and the stored session disagree (the two
+#       are written at different moments, so a crash can do that) the wrong
+#       tab of that Space is pinned, or none.
+#     - Nothing is written while a window closes, so a quit keeps the last
+#       state. Closing the Spaces window while another stays open, and
+#       reopening it later, is not handled.
+#     - Nothing comes back unless Chromium restores the session. Its default
+#       start is a new tab page: then the Spaces are there by name and colour
+#       but have no tabs. Patch 0011 makes "continue where you left off"
+#       the default for that reason.
+#     - After a crash Chromium restores only when asked (the "Restore"
+#       button); the Spaces attach when that restore runs.
 # Side effects of switching focus mode on, for everyone, Spaces or not:
 #  the "Focus tab group" entries appear in the tab and group menus, a
 #  two-finger sideways swipe on the sidebar focuses the next tab group when
@@ -157,6 +195,26 @@
 #    is gone when its Space is shown. NOT checked: that a marked tab really
 #    stays awake past 15 minutes (belongs in the 16-minute test, Task 3
 #    Step 4), and switching the preference while the browser runs.
+#    Restart, same day: PASS twice (73 checks). New (run 4): the browser
+#    started by the test with --restore-last-session and chromedriver
+#    attached; two Spaces, one pinned tab each, Work shown; after a normal
+#    quit and start the Spaces, ids, colour, pages per Space, shown Space and
+#    both pinned tabs are back; killed with SIGKILL and started again,
+#    nothing is restored until ?restore=1, then the same holds for the state
+#    it was killed in. NOT covered: a start without session restore, the
+#    real "Restore" button, a restore with two windows, Spaces with equal
+#    names, a crash between the two writes. The debug page also reports
+#    "discarded" per tab now (for tests/spaces/sleeping_macos.py).
+#    Sleeping tabs (Task 3 Step 4), same day, tests/spaces/sleeping_macos.py,
+#    960 s, two browsers side by side: PASS (36 checks). Preference off: an
+#    ordinary tab and the put-away pinned tab of the hidden Space, and an
+#    ordinary background tab of the shown Space, are asleep; the pinned tab
+#    of the shown Space and the active tab are awake. Preference on: the
+#    put-away pinned tab of the hidden Space is awake and marked, an ordinary
+#    tab of that Space is asleep. Not covered: showing a Space again whose
+#    put-away pinned tab slept. After the last change (?create with a name
+#    that exists) spaces_macos.py passed once more (73 checks) on
+#    build/LT Browser-test.app; the sleeping test was not run again.
 #  - tests/spaces/spaces_macos.py: PASS twice (39 checks, exit 0). Covers: fresh
 #    profile has only Personal and an untouched window; create and switch;
 #    tabs made by chromedriver, by chrome::NewTab() and by window.open() join
@@ -183,7 +241,7 @@
 #  - Sleeping tabs with two Spaces (Task 3 Step 4, the 16-minute test).
 --- /dev/null
 +++ b/chrome/browser/browserlt/spaces/BUILD.gn
-@@ -0,0 +1,66 @@
+@@ -0,0 +1,68 @@
 +# This Source Code Form is subject to the terms of the Mozilla Public
 +# License, v. 2.0. If a copy of the MPL was not distributed with this
 +# file, You can obtain one at https://mozilla.org/MPL/2.0/.
@@ -209,7 +267,9 @@
 +    "//skia",
 +  ]
 +  deps = [
++    "//chrome/app:command_ids",
 +    "//chrome/browser/browserlt:sidebar_style",
++    "//chrome/browser/sessions",
 +    "//chrome/browser/ui:browser_commands",
 +    "//chrome/browser/ui:browser_tabstrip",
 +    "//chrome/browser/ui:ui_features",
@@ -252,7 +312,7 @@
 +}
 --- /dev/null
 +++ b/chrome/browser/browserlt/spaces/space_service.cc
-@@ -0,0 +1,554 @@
+@@ -0,0 +1,740 @@
 +// This Source Code Form is subject to the terms of the Mozilla Public
 +// License, v. 2.0. If a copy of the MPL was not distributed with this
 +// file, You can obtain one at https://mozilla.org/MPL/2.0/.
@@ -268,12 +328,18 @@
 +#include "base/functional/bind.h"
 +#include "base/functional/callback_helpers.h"
 +#include "base/location.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/stringprintf.h"
++#include "base/strings/utf_string_conversions.h"
 +#include "base/task/sequenced_task_runner.h"
++#include "base/values.h"
 +#include "chrome/browser/browserlt/sidebar_style.h"
 +#include "chrome/browser/browserlt/spaces/spaces_internals_source.h"
 +#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/sessions/session_restore.h"
 +#include "chrome/browser/ui/browser_tabstrip.h"
 +#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface_iterator.h"
 +#include "chrome/browser/ui/tabs/tab_group_model.h"
 +#include "chrome/browser/ui/tabs/tab_strip_model.h"
 +#include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
@@ -348,8 +414,14 @@
 +};
 +
 +SpaceService::SpaceService(Profile* profile) : profile_(profile) {
-+  spaces_.push_back({next_id_++, kPersonalSpaceName, kDefaultSpaceColor,
-+                     tab_groups::TabGroupId::CreateEmpty()});
++  Load();
++  if (spaces_.empty()) {
++    spaces_.push_back({next_id_++, kPersonalSpaceName, kDefaultSpaceColor,
++                       tab_groups::TabGroupId::CreateEmpty()});
++  }
++  session_restored_ =
++      SessionRestore::RegisterOnSessionRestoredCallback(base::BindRepeating(
++          &SpaceService::OnSessionRestored, weak_factory_.GetWeakPtr()));
 +  content::URLDataSource::Add(
 +      profile, std::make_unique<SpacesInternalsSource>(profile));
 +  pref_registrar_.Init(profile->GetPrefs());
@@ -373,6 +445,7 @@
 +  const SpaceId id = next_id_++;
 +  spaces_.push_back(
 +      {id, std::move(name), colour, tab_groups::TabGroupId::CreateEmpty()});
++  Save();
 +  return id;
 +}
 +
@@ -383,6 +456,7 @@
 +  }
 +  space->name = std::move(name);
 +  UpdateGroupTitle(*space);
++  Save();
 +}
 +
 +void SpaceService::DeleteSpace(SpaceId id) {
@@ -395,7 +469,9 @@
 +  // Its remembered pinned tabs go to the first Space with its other tabs.
 +  std::vector<tabs::TabHandle> orphans = std::move(stashed_pins_[id]);
 +  stashed_pins_.erase(id);
++  stored_.erase(id);
 +  if (!window_) {
++    Save();
 +    return;
 +  }
 +  Space& first = spaces_.front();
@@ -427,6 +503,7 @@
 +    RestorePins(first);
 +  }
 +  UpdateKeepAwake();
++  Save();
 +}
 +
 +void SpaceService::SwitchTo(BrowserWindowInterface* window, SpaceId id) {
@@ -462,6 +539,7 @@
 +  window_->active = id;
 +  FocusActiveSpace();
 +  RestorePins(*space);
++  Save();
 +}
 +
 +SpaceId SpaceService::GetActiveSpace(BrowserWindowInterface* window) const {
@@ -489,6 +567,7 @@
 +
 +void SpaceService::Shutdown() {
 +  weak_factory_.InvalidateWeakPtrs();
++  session_restored_ = {};
 +  pref_registrar_.RemoveAll();
 +  stashed_pins_.clear();
 +  kept_awake_.clear();
@@ -612,6 +691,10 @@
 +  if (!active) {
 +    return;
 +  }
++  // Whatever happens below, write it down. Not reached while the window is
++  // closing, so that a quit does not wipe what is stored.
++  base::ScopedClosureRunner save(
++      base::BindOnce(&SpaceService::Save, base::Unretained(this)));
 +  // A pinned tab belongs to the Space that is shown.
 +  if (active->IsPinned()) {
 +    KeepFocusFromPinnedTab(active);
@@ -806,10 +889,173 @@
 +  kept_awake_ = std::move(marked);
 +}
 +
++void SpaceService::Load() {
++  for (const base::Value& value :
++       profile_->GetPrefs()->GetList(kSpacesListPref)) {
++    const base::DictValue* const dict = value.GetIfDict();
++    if (!dict) {
++      continue;
++    }
++    const std::optional<int> id = dict->FindInt("id");
++    const std::string* const name = dict->FindString("name");
++    const std::string* const colour = dict->FindString("colour");
++    uint32_t rgb = 0;
++    if (!id || *id < 1 || !name || Find(*id) || !colour ||
++        !base::HexStringToUInt(*colour, &rgb)) {
++      continue;
++    }
++    spaces_.push_back({*id, base::UTF8ToUTF16(*name),
++                       SkColorSetA(rgb, SK_AlphaOPAQUE),
++                       tab_groups::TabGroupId::CreateEmpty()});
++    next_id_ = std::max(next_id_, *id + 1);
++    Stored& stored = stored_[*id];
++    stored.group_colour = dict->FindInt("group_colour").value_or(-1);
++    if (const base::ListValue* const pins = dict->FindList("pins")) {
++      for (const base::Value& pin : *pins) {
++        if (pin.is_int() && pin.GetInt() >= 0) {
++          stored.pins.push_back(pin.GetInt());
++        }
++      }
++    }
++  }
++}
++
++void SpaceService::Save() {
++  PrefService* const prefs = profile_->GetPrefs();
++  const TabStripModel* const tab_strip = model();
++  base::ListValue list;
++  for (const Space& space : spaces_) {
++    // Without a window the tabs are not known: keep what was known last.
++    if (tab_strip) {
++      Stored stored;
++      if (HasTabs(space)) {
++        const TabGroup* const group =
++            tab_strip->group_model()->GetTabGroup(space.group);
++        stored.group_colour = static_cast<int>(group->visual_data()->color());
++        const int start = static_cast<int>(group->ListTabs().start());
++        if (const auto it = stashed_pins_.find(space.id);
++            it != stashed_pins_.end()) {
++          for (const tabs::TabHandle& handle : it->second) {
++            const tabs::TabInterface* const tab = handle.Get();
++            const int index =
++                tab ? tab_strip->GetIndexOfTab(tab) : TabStripModel::kNoTab;
++            if (index != TabStripModel::kNoTab &&
++                tab->GetGroup() == space.group) {
++              stored.pins.push_back(index - start);
++            }
++          }
++        }
++      }
++      stored_[space.id] = std::move(stored);
++    }
++    const Stored& stored = stored_[space.id];
++    base::DictValue dict;
++    dict.Set("id", space.id);
++    dict.Set("name", base::UTF16ToUTF8(space.name));
++    dict.Set("colour", base::StringPrintf("%06X", space.colour & 0x00FFFFFF));
++    dict.Set("group_colour", stored.group_colour);
++    base::ListValue pins;
++    for (const int pin : stored.pins) {
++      pins.Append(pin);
++    }
++    dict.Set("pins", std::move(pins));
++    list.Append(std::move(dict));
++  }
++  if (prefs->GetList(kSpacesListPref) != list) {
++    prefs->SetList(kSpacesListPref, std::move(list));
++  }
++  if (window_) {
++    if (prefs->GetInteger(kActiveSpacePref) != window_->active) {
++      prefs->SetInteger(kActiveSpacePref, window_->active);
++    }
++    if (!prefs->GetBoolean(kSpacesInUsePref)) {
++      prefs->SetBoolean(kSpacesInUsePref, true);
++    }
++  }
++}
++
++void SpaceService::OnSessionRestored(Profile* profile, int tab_count) {
++  if (profile != profile_ || window_ || !IsEnabled() ||
++      !profile_->GetPrefs()->GetBoolean(kSpacesInUsePref)) {
++    return;
++  }
++  for (BrowserWindowInterface* const window : GetAllBrowserWindowInterfaces()) {
++    if (!CanUse(window)) {
++      continue;
++    }
++    TabStripModel* const tab_strip = window->GetTabStripModel();
++    const TabGroupModel* const groups = tab_strip->group_model();
++    std::vector<tab_groups::TabGroupId> ids = groups->ListTabGroups();
++    std::ranges::sort(ids, {}, [groups](const tab_groups::TabGroupId& id) {
++      return groups->GetTabGroup(id)->ListTabs().start();
++    });
++    // Each Space takes the first group, in tab strip order, with its name as
++    // title (and its colour, when that was stored) that no Space took yet.
++    std::map<SpaceId, tab_groups::TabGroupId> found;
++    for (const Space& space : spaces_) {
++      const Stored& stored = stored_[space.id];
++      for (const tab_groups::TabGroupId& id : ids) {
++        const tab_groups::TabGroupVisualData* const visual =
++            groups->GetTabGroup(id)->visual_data();
++        const bool taken = std::ranges::any_of(
++            found, [&id](const auto& entry) { return entry.second == id; });
++        if (!taken && visual->title() == space.name &&
++            (stored.group_colour < 0 ||
++             static_cast<int>(visual->color()) == stored.group_colour)) {
++          found.emplace(space.id, id);
++          break;
++        }
++      }
++    }
++    if (found.empty()) {
++      continue;  // Not the window that showed Spaces.
++    }
++    const SpaceId stored_active =
++        profile_->GetPrefs()->GetInteger(kActiveSpacePref);
++    window_ = std::make_unique<Window>(
++        this, window, Find(stored_active) ? stored_active : spaces_.front().id);
++    for (Space& space : spaces_) {
++      if (const auto it = found.find(space.id); it != found.end()) {
++        space.group = it->second;
++      }
++    }
++    // Chromium has put the window back into focus mode for the group that
++    // was focused; that group's Space is the one shown.
++    if (const std::optional<tab_groups::TabGroupId> focused =
++            tab_strip->GetFocusedGroup()) {
++      if (const Space* const space = FindByGroup(*focused)) {
++        window_->active = space->id;
++      }
++    }
++    // The pinned tabs that were put away, by their place in the group.
++    for (const Space& space : spaces_) {
++      if (space.id == window_->active || !HasTabs(space)) {
++        continue;
++      }
++      const gfx::Range range = groups->GetTabGroup(space.group)->ListTabs();
++      std::vector<tabs::TabHandle> pins;
++      for (const int offset : stored_[space.id].pins) {
++        const size_t index = range.start() + static_cast<size_t>(offset);
++        if (index < range.end()) {
++          pins.push_back(
++              tab_strip->GetTabAtIndex(static_cast<int>(index))->GetHandle());
++        }
++      }
++      if (!pins.empty()) {
++        stashed_pins_[space.id] = std::move(pins);
++      }
++    }
++    FocusActiveSpace();
++    UpdateKeepAwake();
++    ScheduleReconcile();
++    return;
++  }
++}
++
 +}  // namespace browserlt
 --- /dev/null
 +++ b/chrome/browser/browserlt/spaces/space_service.h
-@@ -0,0 +1,178 @@
+@@ -0,0 +1,211 @@
 +// This Source Code Form is subject to the terms of the Mozilla Public
 +// License, v. 2.0. If a copy of the MPL was not distributed with this
 +// file, You can obtain one at https://mozilla.org/MPL/2.0/.
@@ -822,6 +1068,7 @@
 +#include <string>
 +#include <vector>
 +
++#include "base/callback_list.h"
 +#include "base/memory/raw_ptr.h"
 +#include "base/memory/weak_ptr.h"
 +#include "components/keyed_service/core/keyed_service.h"
@@ -849,6 +1096,18 @@
 +inline constexpr char kKeepPinnedTabsAwakePref[] =
 +    "browserlt.spaces.keep_pinned_tabs_awake";
 +
++// Where the Spaces are kept between runs (profile preferences):
++//  - kSpacesListPref: one dictionary per Space, in order: "id", "name",
++//    "colour" (RRGGBB), and what is needed to find its tabs again after a
++//    restart: "group_colour" (the tab group's colour, an integer) and "pins"
++//    (the places, counted from the start of its group, of the pinned tabs
++//    that were put away while the Space was not shown).
++//  - kActiveSpacePref: the id of the Space that is shown.
++//  - kSpacesInUsePref: true once a window shows Spaces.
++inline constexpr char kSpacesListPref[] = "browserlt.spaces.list";
++inline constexpr char kActiveSpacePref[] = "browserlt.spaces.active";
++inline constexpr char kSpacesInUsePref[] = "browserlt.spaces.in_use";
++
 +struct Space {
 +  SpaceId id;
 +  std::u16string name;
@@ -866,7 +1125,8 @@
 +// Limits of this version, on purpose:
 +//  - Spaces are shown in one window at a time: the first window SwitchTo() is
 +//    called for. Other windows stay ordinary windows until that one closes.
-+//  - Nothing happens to a window until SwitchTo() is called for it. From then
++//  - Nothing happens to a window until SwitchTo() is called for it, or until
++//    session restore brings back a window that showed Spaces. From then
 +//    on the window is always inside a Space: when focus mode is left some
 +//    other way (the unfocus button, a tab from another Space being activated,
 +//    a Space's last tab closing), the service puts the window back into the
@@ -964,6 +1224,17 @@
 +  // service marked are unmarked, so a mark set by an extension stays.
 +  void UpdateKeepAwake();
 +
++  // Reads the Spaces from the preferences. Their tabs are found later, in
++  // OnSessionRestored().
++  void Load();
++  // Writes the Spaces to the preferences, when something changed.
++  void Save();
++  // Session restore has made its windows. Tab groups get new ids on every
++  // restart (session_restore.cc, "Relabel group IDs"), so each Space is
++  // matched to the restored group that carries its name as title, in tab
++  // strip order, and the window with those groups shows Spaces again.
++  void OnSessionRestored(Profile* profile, int tab_count);
++
 +  // Called (through Window) for every change of the tab strip. The model
 +  // must not be changed from inside its own notification, so the work is
 +  // done in Reconcile(), posted.
@@ -978,9 +1249,17 @@
 +  std::map<SpaceId, std::vector<tabs::TabHandle>> stashed_pins_;
 +  // The tabs UpdateKeepAwake() marked.
 +  std::vector<tabs::TabHandle> kept_awake_;
++  // Per Space, what Save() last wrote about its tabs, and what Load() read.
++  struct Stored {
++    int group_colour = -1;
++    std::vector<int> pins;
++  };
++  std::map<SpaceId, Stored> stored_;
++  base::CallbackListSubscription session_restored_;
 +  PrefChangeRegistrar pref_registrar_;
 +  SpaceId next_id_ = 1;
-+  // The window that shows Spaces; null until the first SwitchTo().
++  // The window that shows Spaces; null until the first SwitchTo() or until
++  // OnSessionRestored() finds it.
 +  std::unique_ptr<Window> window_;
 +  base::WeakPtrFactory<SpaceService> weak_factory_{this};
 +};
@@ -990,7 +1269,7 @@
 +#endif  // CHROME_BROWSER_BROWSERLT_SPACES_SPACE_SERVICE_H_
 --- /dev/null
 +++ b/chrome/browser/browserlt/spaces/space_service_factory.cc
-@@ -0,0 +1,49 @@
+@@ -0,0 +1,52 @@
 +// This Source Code Form is subject to the terms of the Mozilla Public
 +// License, v. 2.0. If a copy of the MPL was not distributed with this
 +// file, You can obtain one at https://mozilla.org/MPL/2.0/.
@@ -1037,6 +1316,9 @@
 +void SpaceServiceFactory::RegisterProfilePrefs(
 +    user_prefs::PrefRegistrySyncable* registry) {
 +  registry->RegisterBooleanPref(kKeepPinnedTabsAwakePref, false);
++  registry->RegisterListPref(kSpacesListPref);
++  registry->RegisterIntegerPref(kActiveSpacePref, 0);
++  registry->RegisterBooleanPref(kSpacesInUsePref, false);
 +}
 +
 +}  // namespace browserlt
@@ -1287,7 +1569,7 @@
 +}  // namespace browserlt
 --- /dev/null
 +++ b/chrome/browser/browserlt/spaces/spaces_internals_source.cc
-@@ -0,0 +1,182 @@
+@@ -0,0 +1,214 @@
 +// This Source Code Form is subject to the terms of the Mozilla Public
 +// License, v. 2.0. If a copy of the MPL was not distributed with this
 +// file, You can obtain one at https://mozilla.org/MPL/2.0/.
@@ -1303,10 +1585,12 @@
 +#include "base/strings/stringprintf.h"
 +#include "base/strings/utf_string_conversions.h"
 +#include "base/values.h"
++#include "chrome/app/chrome_command_ids.h"
 +#include "chrome/browser/browserlt/sidebar_style.h"
 +#include "chrome/browser/browserlt/spaces/space_service.h"
 +#include "chrome/browser/browserlt/spaces/space_service_factory.h"
 +#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/sessions/session_restore.h"
 +#include "chrome/browser/ui/browser_commands.h"
 +#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 +#include "chrome/browser/ui/tabs/tab_enums.h"
@@ -1346,8 +1630,18 @@
 +        base::HexStringToUInt(hex, &rgb)) {
 +      colour = SkColorSetA(rgb, SK_AlphaOPAQUE);
 +    }
-+    action.Set("created",
-+               service->CreateSpace(base::UTF8ToUTF16(value), colour));
++    // A tab keeps this address, and the action runs again whenever the tab
++    // is loaded again (reload, session restore). Spaces are stored now, so
++    // a name that exists is not created a second time.
++    const std::u16string name = base::UTF8ToUTF16(value);
++    SpaceId id = 0;
++    for (const Space& space : service->GetSpaces()) {
++      if (space.name == name) {
++        id = space.id;
++        break;
++      }
++    }
++    action.Set("created", id ? id : service->CreateSpace(name, colour));
 +  } else if (net::GetValueForKeyInQuery(url, "switch", &value)) {
 +    int id = 0;
 +    const bool valid = window && base::StringToInt(value, &id);
@@ -1371,6 +1665,22 @@
 +      window->GetTabStripModel()->SetTabPinned(index, pin);
 +    }
 +    action.Set(pin ? "pinned" : "unpinned", valid);
++  } else if (net::GetValueForKeyInQuery(url, "command", &value)) {
++    // Runs a command the way its key does. Only the commands that move
++    // between Spaces: other apps can open this address.
++    int id = 0;
++    const bool valid =
++        window && base::StringToInt(value, &id) &&
++        (id == IDC_FOCUS_NEXT_TAB_GROUP || id == IDC_FOCUS_PREV_TAB_GROUP ||
++         (id >= IDC_LT_SWITCH_SPACE_1 && id <= IDC_LT_SWITCH_SPACE_9));
++    action.Set("command", valid && chrome::ExecuteCommand(window, id));
++  } else if (net::GetValueForKeyInQuery(url, "restore", &value)) {
++    // What the "Restore" button does after a crash. For the restart test:
++    // nobody can press that button there.
++    if (window) {
++      SessionRestore::RestoreSessionAfterCrash(window);
++    }
++    action.Set("restore", window != nullptr);
 +  }
 +  return action;
 +}
@@ -1451,6 +1761,10 @@
 +        const std::optional<tab_groups::TabGroupId> group = tab->GetGroup();
 +        base::DictValue tab_dict = DescribeTab(tab_strip, tab);
 +        tab_dict.Set("pinned", tab->IsPinned());
++        // True while the tab is asleep (discarded by Memory Saver).
++        tab_dict.Set("discarded",
++                     performance_manager::PageLiveStateDecorator::IsDiscarded(
++                         tab->GetContents()));
 +        // False: Memory Saver will not put this tab to sleep.
 +        tab_dict.Set("auto_discardable",
 +                     performance_manager::PageLiveStateDecorator::

@@ -5,8 +5,8 @@
 
 Drives the browser with chromedriver and reads and steers Spaces through the
 debug page chrome://lt-spaces-internals (JSON; ?create=<name>, ?switch=<id>,
-?newtab=1, ?pin=<tab index>, ?unpin=<tab index> act on the window the page
-is in). Pages come from a local server
+?newtab=1, ?pin=<tab index>, ?unpin=<tab index>, ?restore=1, ?command=<id> act
+on the window the page is in). Pages come from a local server
 on 127.0.0.1; nothing else is contacted by the test.
 
 Run 1, fresh profile:
@@ -45,6 +45,17 @@ Run 3, fresh profile, preference browserlt.spaces.keep_pinned_tabs_awake set
 tab is, and the mark is gone when its Space is shown again. Run 1 checks that
 without the preference no tab gets the mark. That the mark really keeps a tab
 awake for 15 minutes is not checked here.
+
+Run 4, fresh profile, the browser started by the test itself, as a person
+starts it, and chromedriver attached to it afterwards (a browser that
+chromedriver starts never restores its session). No switch and no setting
+asks for the restore: "continue where you left off" is the default (patch
+0011), and this run fails without it. Two Spaces with pages, one pinned tab
+each, Work shown. Quit and start again on the same profile: the same Spaces
+with name and colour, the same pages per Space, Work shown, Work's pinned tab
+pinned, and Personal's pinned tab pinned again once Personal is shown. Then
+the browser is killed (SIGKILL) and started once more, with the same checks
+for the state it was killed in.
 
 Not covered: what switching looks like, Cmd+T as a key press, restart
 (plan 1b Task 4), sleeping tabs (Task 3 Step 4).
@@ -113,8 +124,15 @@ class Checks:
 class Session:
     """One browser started through chromedriver."""
 
-    def __init__(self, base, binary, profile, extra_args=(), prefs=None):
+    def __init__(self, base, binary, profile, extra_args=(), prefs=None, attach=None):
         self.base = base
+        if attach:
+            # A browser that is running already, by its DevTools port.
+            caps = {"capabilities": {"alwaysMatch": {"goog:chromeOptions": {
+                "debuggerAddress": f"127.0.0.1:{attach}"}}}}
+            self.sid = call("POST", f"{base}/session", caps)["sessionId"]
+            self.url = f"{base}/session/{self.sid}"
+            return
         options = {
             "binary": str(binary),
             "args": [f"--user-data-dir={profile}", "--use-mock-keychain",
@@ -161,6 +179,11 @@ class Session:
         # again, after the action. See the note on use().
         text = call("POST", f"{self.url}/execute/sync",
                     {"script": "return document.body.innerText;", "args": []})
+        if query:
+            # Do not leave the action in the tab's address: the action runs
+            # again whenever the tab is loaded again, and session restore
+            # loads tabs. (Same tab, so nothing is activated.)
+            call("POST", f"{self.url}/url", {"url": INTERNALS})
         return json.loads(text)
 
     def new_handle(self, known, seconds=20):
@@ -174,6 +197,11 @@ class Session:
 
     def quit(self):
         call("DELETE", self.url)
+
+    def fresh_tab(self):
+        """A new tab made without choosing one of the tabs that are there
+        (using one would activate it, and with it its Space)."""
+        return call("POST", f"{self.url}/window/new", {"type": "tab"})["handle"]
 
 
 def space(state, name):
@@ -455,6 +483,30 @@ def run_spaces(c, s, app, profile, site):
             len(pinned(st)) == 1 and tab(st, site + "/w-pin")["group"] == space(st, "Work")["group"]
             and st["window"]["focused_group"] == space(st, "Work")["group"], st["window"])
 
+    # 9. The commands behind the Arc shortcuts (the keys themselves cannot be
+    # pressed from here): Ctrl+1 and Ctrl+2 show the first and second Space,
+    # Cmd+Opt+Right the next one.
+    st = s.state(hd, "?command=34110")        # IDC_LT_SWITCH_SPACE_1
+    c.check("the Ctrl+1 command ran", st.get("action", {}).get("command") is True, st.get("action"))
+    st = s.state(h0)
+    c.check("Ctrl+1 shows the first Space, Personal",
+            st["window"]["active_space"] == personal
+            and st["window"]["focused_group"] == space(st, "Personal")["group"], st["window"])
+    s.state(h0, "?command=34111")             # IDC_LT_SWITCH_SPACE_2
+    st = s.state(hd)
+    c.check("Ctrl+2 shows the second Space, Work",
+            st["window"]["active_space"] == work
+            and st["window"]["focused_group"] == space(st, "Work")["group"], st["window"])
+    st = s.state(hd, "?command=34119")
+    c.check("a command that is not one of these is refused",
+            st.get("action", {}).get("command") is False, st.get("action"))
+    s.state(hd, "?command=34102")             # IDC_FOCUS_NEXT_TAB_GROUP
+    time.sleep(1)
+    st = s.state(s.fresh_tab())
+    c.check("Cmd+Opt+Right goes to the other Space, in focus mode",
+            st["window"]["active_space"] == personal
+            and st["window"]["focused_group"] == space(st, "Personal")["group"], st["window"])
+
 
 def run_keep_awake(c, s, site):
     h0 = s.handles()[0]
@@ -488,6 +540,91 @@ def run_keep_awake(c, s, site):
             and all(t.get("auto_discardable") is True for t in st["window"]["tabs"]), st["window"])
 
 
+def start_and_attach(base, binary, profile):
+    """Starts the browser the way a person does and attaches chromedriver to
+    it. Returns the Session."""
+    port = free_port()
+    subprocess.Popen([str(binary), f"--user-data-dir={profile}", "--use-mock-keychain",
+                      "--no-first-run",
+                      f"--remote-debugging-port={port}"],
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for _ in range(60):
+        try:
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/json/version", timeout=2).read()
+            break
+        except OSError:
+            time.sleep(0.5)
+    else:
+        raise RuntimeError("the browser did not open its DevTools port")
+    time.sleep(3)                             # let session restore finish
+    return Session(base, binary, profile, attach=port)
+
+
+def stop_browser(profile, sig="-TERM"):
+    """Stops this run's browser, found by its profile path. TERM is a normal
+    quit, KILL a crash."""
+    subprocess.run(["pkill", sig, "-f", f"user-data-dir={profile}"], check=False)
+    if not wait_for_exit(profile):
+        raise RuntimeError("the browser did not stop")
+
+
+def restart_first(c, s, site):
+    """Run 4, before the first restart. Leaves Work shown."""
+    h0 = s.handles()[0]
+    st = s.state(h0, "?create=Work&colour=1E8E3E")
+    work, personal = st["action"]["created"], st["spaces"][0]["id"]
+    hp = s.new_tab(h0)
+    s.go(hp, site + "/p1")
+    hpp = s.new_tab(h0)
+    s.go(hpp, site + "/p-pin")
+    st = s.state(h0, f"?switch={personal}")
+    st = s.state(h0, f"?pin={next(i for i, t in enumerate(st['window']['tabs']) if t['url'] == site + '/p-pin')}")
+    known = set(s.handles())
+    s.state(h0, f"?switch={work}")
+    hw = s.new_handle(known)
+    s.go(hw, site + "/w1")
+    hwp = s.new_tab(hw)
+    s.go(hwp, site + "/w-pin")
+    hd = s.new_tab(hw)
+    st = s.state(hd)
+    st = s.state(hd, f"?pin={next(i for i, t in enumerate(st['window']['tabs']) if t['url'] == site + '/w-pin')}")
+    st = s.state(hd)
+    c.need("before the restart: Work shown with its pinned tab, Personal's pinned tab put away",
+           st["window"]["active_space"] == work
+           and [t["url"] for t in st["window"]["tabs"] if t["pinned"]] == [site + "/w-pin"]
+           and pages(space(st, "Personal"), site) == ["/p-pin", "/p1"]
+           and pages(space(st, "Work"), site) == ["/w1"], st)
+    return personal, work
+
+
+def check_restored(c, s, site, personal, work, shown, when):
+    """After a restart: `shown` is the Space that must be on screen."""
+    hn = s.fresh_tab()
+    st = s.state(hn)
+    w, p = space(st, "Work"), space(st, "Personal")
+    c.need(f"{when}: both Spaces are there, with their ids",
+           w is not None and p is not None and w["id"] == work and p["id"] == personal
+           and len(st["spaces"]) == 2, st.get("spaces"))
+    c.check(f"{when}: Work kept its colour", w["colour"] == "#1E8E3E", w["colour"])
+    c.check(f"{when}: the window shows Spaces, on the Space that was shown",
+            st["window"]["shows_spaces"] is True and st["window"]["active_space"] == shown
+            and st["window"]["focused_group"] == space(st, "Work" if shown == work else "Personal")["group"] != "",
+            st["window"])
+    pins = [t["url"] for t in st["window"]["tabs"] if t["pinned"]]
+    own, other = ("/w-pin", "/p-pin") if shown == work else ("/p-pin", "/w-pin")
+    c.check(f"{when}: only the shown Space's pinned tab is pinned", pins == [site + own], pins)
+    everything = pages(st["window"]["tabs"], site)
+    c.check(f"{when}: every page is back", everything == ["/p-pin", "/p1", "/w-pin", "/w1"], everything)
+    hidden = p if shown == work else w
+    c.check(f"{when}: the hidden Space has its pages, its pinned tab among them",
+            pages(hidden, site) == sorted([other, "/p1" if shown == work else "/w1"]), pages(hidden, site))
+    st = s.state(hn, f"?switch={personal if shown == work else work}")
+    st = s.state(s.fresh_tab())
+    pins = [t["url"] for t in st["window"]["tabs"] if t["pinned"]]
+    c.check(f"{when}: shown again, the other Space's pinned tab is pinned again",
+            pins == [site + other], pins)
+
+
 def run_feature_off(c, s):
     h0 = s.handles()[0]
     st = s.state(h0)
@@ -515,7 +652,7 @@ def main(argv):
         return 2
 
     work = pathlib.Path(tempfile.mkdtemp(prefix="browserlt-spaces-"))
-    profiles = [work / "profile1", work / "profile2", work / "profile3"]
+    profiles = [work / "profile1", work / "profile2", work / "profile3", work / "profile4"]
     driver_proc = None
     server = None
     c = Checks()
@@ -565,6 +702,38 @@ def main(argv):
                     pass
                 if not wait_for_exit(profile):
                     raise RuntimeError("the browser did not quit")
+        # Run 4: restart, then kill and restart.
+        print("-- run 4 (restart)")
+        profile = profiles[3]
+        try:
+            s = start_and_attach(base, binary, profile)
+            try:
+                personal, work_id = restart_first(c, s, site)
+                time.sleep(3)
+            finally:
+                stop_browser(profile)
+            s = start_and_attach(base, binary, profile)
+            try:
+                check_restored(c, s, site, personal, work_id, work_id, "after a restart")
+                # Now Personal is shown. Give the browser time to write that
+                # down, then kill it.
+                time.sleep(20)
+            finally:
+                stop_browser(profile, "-KILL")
+            s = start_and_attach(base, binary, profile)
+            try:
+                # After a crash the browser does not restore by itself: it
+                # offers a "Restore" button. ?restore=1 runs what the button
+                # runs.
+                st = s.state(s.handles()[0], "?restore=1")
+                c.check("after being killed: nothing is restored until asked, then the restore runs",
+                        st.get("action", {}).get("restore") is True, st.get("action"))
+                time.sleep(3)
+                check_restored(c, s, site, personal, work_id, personal, "after being killed")
+            finally:
+                stop_browser(profile)
+        except Failed:
+            pass
         print(f"spaces: {'PASS' if not c.failed else f'FAIL ({c.failed} checks)'}")
         return 0 if not c.failed else 1
     except Exception as e:  # the test itself failed to run

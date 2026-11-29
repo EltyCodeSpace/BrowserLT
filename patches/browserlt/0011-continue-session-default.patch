@@ -1,0 +1,27 @@
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+#
+# Start where you left off, by default (the owner's decision, 2026-11-29).
+# Chromium starts on a new tab page unless the person chose "Continue where
+# you left off". Spaces keep their tabs in the session, so with that default
+# every restart would give Spaces without tabs. Chromium has a switch for the
+# default, the parameter "continue_session" of the feature
+# kSessionRestoreInfobar (read in SessionStartupPref::GetDefaultStartupType);
+# this turns it on. It changes the default only: a choice made in Settings >
+# On startup stays as it is.
+# Verified: tests/spaces/spaces_macos.py run 4 starts the browser with no
+# switch and no setting, quits and starts it again; the Spaces and their tabs
+# are back. Without this patch that run fails.
+# Not verified: what the person sees. kSessionRestoreInfobar may show an
+# information bar about the restored session after a start; nobody looked.
+# After a crash Chromium still restores only when asked.
+--- a/chrome/browser/ui/ui_features.cc
++++ b/chrome/browser/ui/ui_features.cc
+@@ -390,7 +390,7 @@
+                    kSetDefaultToContinueSession,
+                    &kSessionRestoreInfobar,
+                    "continue_session",
+-                   false);
++                   true);
+ #endif
+ 
+ #if !BUILDFLAG(IS_ANDROID)

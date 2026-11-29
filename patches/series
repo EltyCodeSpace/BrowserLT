@@ -13,3 +13,5 @@ browserlt/0007-subresource-filter-always-on.patch
 browserlt/0008-extension-updates-opt-in.patch
 browserlt/0009-glass-sidebar.patch
 browserlt/0010-spaces.patch
+browserlt/0011-continue-session-default.patch
+browserlt/0012-arc-shortcuts.patch

@@ -1,0 +1,207 @@
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+#
+# Arc's keyboard shortcuts on macOS, for the things this browser has (the
+# owner asked for them, 2026-11-29). Arc's own shortcut page refuses automated
+# reading; the keys are taken from two third-party lists from 2023
+# (hongkiat.com/blog/arc-browser-keyboard-shortcuts,
+# allthings.how/arc-keyboard-shortcuts-for-mac), so they may be out of date.
+#   Ctrl+1..9        show Space 1..9 (new commands IDC_LT_SWITCH_SPACE_1..9;
+#                    Ctrl+digit had no meaning in Chromium on macOS)
+#   Cmd+Opt+Right    next Space      (was: next tab)
+#   Cmd+Opt+Left     previous Space  (was: previous tab)
+#   Cmd+Opt+Down     next tab        (was: focus next pane)
+#   Cmd+Opt+Up       previous tab    (was: focus previous pane)
+#   Cmd+S            show/hide the sidebar (was: save page; sidebar was
+#                    Cmd+Shift+L)
+#   Cmd+Shift+S      save page as
+#   Cmd+D            pin/unpin the tab (was: bookmark this tab, which keeps
+#                    its menu entry but has no key now)
+#   Cmd+Shift+C      copy the page's address (was: inspect element, which
+#                    stays on Cmd+Opt+C)
+#   Ctrl+Shift+=     split view (Cmd+Opt+N still does it too)
+# Next/previous Space are Chromium's "focus next/previous tab group"
+# commands: with Spaces in use the Spaces service follows the group that
+# comes into focus. They also stop at tab groups the user made.
+# A command only runs through Chromium's actions (kUseActionsForBrowserCommands
+# is on), so each new command needs an id, an action id and an action item.
+# Not added, because the feature does not exist here: command bar, Little
+# Arc, Library, Easel, notes, clear unpinned tabs (Cmd+Shift+K, plan 1b
+# Task 5), close split view, recent tabs on Ctrl+Tab.
+# Verified: tests/spaces/spaces_macos.py runs the commands for Ctrl+1,
+# Ctrl+2 and Cmd+Opt+Right through the debug page (?command=<id>) and sees
+# the Space change.
+# Not verified: every key. Nobody pressed one; the tables were only read.
+# Whether macOS takes Ctrl+digit first (Mission Control "Switch to Desktop N",
+# when that is switched on) is unknown. "Focus next/previous pane" has lost
+# Cmd+Opt+Down/Up; whether another key still reaches it was not checked.
+--- a/chrome/app/chrome_command_ids.h
++++ b/chrome/app/chrome_command_ids.h
+@@ -131,6 +131,16 @@
+ #define IDC_GROUP_UNGROUPED_TABS      34105
+ #define IDC_ADD_NEW_TAB_RECENT_GROUP  34107
+ #define IDC_UNFOCUS_TAB_GROUP         34108
++// BrowserLT: show Space 1..9 (Ctrl+1..9, as in Arc).
++#define IDC_LT_SWITCH_SPACE_1         34110
++#define IDC_LT_SWITCH_SPACE_2         34111
++#define IDC_LT_SWITCH_SPACE_3         34112
++#define IDC_LT_SWITCH_SPACE_4         34113
++#define IDC_LT_SWITCH_SPACE_5         34114
++#define IDC_LT_SWITCH_SPACE_6         34115
++#define IDC_LT_SWITCH_SPACE_7         34116
++#define IDC_LT_SWITCH_SPACE_8         34117
++#define IDC_LT_SWITCH_SPACE_9         34118
+ 
+ // Page-related commands
+ #define IDC_BOOKMARK_THIS_TAB           35000
+--- a/chrome/browser/global_keyboard_shortcuts_mac.mm
++++ b/chrome/browser/global_keyboard_shortcuts_mac.mm
+@@ -118,8 +118,13 @@
+       {true,  true,  false, false, kVK_ANSI_LeftBracket,  IDC_SELECT_PREVIOUS_TAB},
+       {false, false, true,  false, kVK_PageDown,          IDC_SELECT_NEXT_TAB},
+       {false, false, true,  false, kVK_PageUp,            IDC_SELECT_PREVIOUS_TAB},
+-      {true,  false, false, true,  kVK_RightArrow,        IDC_SELECT_NEXT_TAB},
+-      {true,  false, false, true,  kVK_LeftArrow,         IDC_SELECT_PREVIOUS_TAB},
++      // BrowserLT, as in Arc: Cmd+Opt+Right/Left go to the next/previous
++      // Space (a Space is a tab group in focus mode), Cmd+Opt+Down/Up to the
++      // next/previous tab.
++      {true,  false, false, true,  kVK_RightArrow,        IDC_FOCUS_NEXT_TAB_GROUP},
++      {true,  false, false, true,  kVK_LeftArrow,         IDC_FOCUS_PREV_TAB_GROUP},
++      {true,  false, false, true,  kVK_DownArrow,         IDC_SELECT_NEXT_TAB},
++      {true,  false, false, true,  kVK_UpArrow,           IDC_SELECT_PREVIOUS_TAB},
+       {false, true,  true,  false, kVK_PageDown,          IDC_MOVE_TAB_NEXT},
+       {false, true,  true,  false, kVK_PageUp,            IDC_MOVE_TAB_PREVIOUS},
+ 
+@@ -145,10 +150,22 @@
+ 
+       {true,  true,  false, false, kVK_ANSI_M,            IDC_SHOW_AVATAR_MENU},
+       {true,  false, false, true,  kVK_ANSI_L,            IDC_SHOW_DOWNLOADS},
+-      {true,  true,  false, false, kVK_ANSI_C,            IDC_DEV_TOOLS_INSPECT},
++      // BrowserLT, as in Arc: Cmd+Shift+C copies the page's address
++      // (inspecting an element stays on Cmd+Opt+C), Cmd+D pins or unpins the
++      // tab, Ctrl+Shift+= splits the view, Ctrl+1..9 show Space 1..9.
++      {true,  true,  false, false, kVK_ANSI_C,            IDC_COPY_URL},
+       {true,  false, false, true,  kVK_ANSI_C,            IDC_DEV_TOOLS_INSPECT},
+-      {true,  false, false, true,  kVK_DownArrow,         IDC_FOCUS_NEXT_PANE},
+-      {true,  false, false, true,  kVK_UpArrow,           IDC_FOCUS_PREVIOUS_PANE},
++      {true,  false, false, false, kVK_ANSI_D,            IDC_WINDOW_PIN_TAB},
++      {false, true,  true,  false, kVK_ANSI_Equal,        IDC_NEW_SPLIT_TAB},
++      {false, false, true,  false, kVK_ANSI_1,            IDC_LT_SWITCH_SPACE_1},
++      {false, false, true,  false, kVK_ANSI_2,            IDC_LT_SWITCH_SPACE_2},
++      {false, false, true,  false, kVK_ANSI_3,            IDC_LT_SWITCH_SPACE_3},
++      {false, false, true,  false, kVK_ANSI_4,            IDC_LT_SWITCH_SPACE_4},
++      {false, false, true,  false, kVK_ANSI_5,            IDC_LT_SWITCH_SPACE_5},
++      {false, false, true,  false, kVK_ANSI_6,            IDC_LT_SWITCH_SPACE_6},
++      {false, false, true,  false, kVK_ANSI_7,            IDC_LT_SWITCH_SPACE_7},
++      {false, false, true,  false, kVK_ANSI_8,            IDC_LT_SWITCH_SPACE_8},
++      {false, false, true,  false, kVK_ANSI_9,            IDC_LT_SWITCH_SPACE_9},
+       {true,  true,  false, true,  kVK_ANSI_A,            IDC_FOCUS_INACTIVE_POPUP_FOR_ACCESSIBILITY},
+       {true,  false, false, true,  kVK_ANSI_R,            IDC_SHOW_READING_MODE_KEYBOARD},
+     });
+--- a/chrome/browser/ui/BUILD.gn
++++ b/chrome/browser/ui/BUILD.gn
+@@ -295,6 +295,7 @@
+     sources = [ "browser_actions.cc" ]
+     public_deps = [ "//base" ]
+     deps = [
++      "//chrome/browser/browserlt/spaces",
+       ":browser_actions",
+       ":browser_command_controller",
+       ":browser_commands",
+--- a/chrome/browser/ui/actions/chrome_action_id.h
++++ b/chrome/browser/ui/actions/chrome_action_id.h
+@@ -102,6 +102,15 @@
+   E(kActionCloseTabGroup, IDC_CLOSE_TAB_GROUP) \
+   E(kActionGroupUngroupedTabs, IDC_GROUP_UNGROUPED_TABS) \
+   E(kActionAddNewTabRecentGroup, IDC_ADD_NEW_TAB_RECENT_GROUP) \
++  E(kActionBrowserLtSwitchSpace1, IDC_LT_SWITCH_SPACE_1) \
++  E(kActionBrowserLtSwitchSpace2, IDC_LT_SWITCH_SPACE_2) \
++  E(kActionBrowserLtSwitchSpace3, IDC_LT_SWITCH_SPACE_3) \
++  E(kActionBrowserLtSwitchSpace4, IDC_LT_SWITCH_SPACE_4) \
++  E(kActionBrowserLtSwitchSpace5, IDC_LT_SWITCH_SPACE_5) \
++  E(kActionBrowserLtSwitchSpace6, IDC_LT_SWITCH_SPACE_6) \
++  E(kActionBrowserLtSwitchSpace7, IDC_LT_SWITCH_SPACE_7) \
++  E(kActionBrowserLtSwitchSpace8, IDC_LT_SWITCH_SPACE_8) \
++  E(kActionBrowserLtSwitchSpace9, IDC_LT_SWITCH_SPACE_9) \
+   E(kActionFakePageActionForDebug, IDC_FAKE_PAGE_ACTION_FOR_DEBUG) \
+   /* Page-manipulation commands that target a specified tab, which may not */ \
+   /* be the active one. */ \
+--- a/chrome/browser/ui/browser_actions.cc
++++ b/chrome/browser/ui/browser_actions.cc
+@@ -109,6 +109,8 @@
+ #include "chrome/browser/ui/browser_commands.h"
+ #include "chrome/browser/ui/browser_element_identifiers.h"
+ #include "chrome/browser/ui/browser_select_file_dialog_controller.h"
++#include "chrome/browser/browserlt/spaces/space_service.h"
++#include "chrome/browser/browserlt/spaces/space_service_factory.h"
+ #include "chrome/browser/ui/browser_window.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface_iterator.h"
+@@ -3425,6 +3427,37 @@
+           .SetActionId(kActionFocusNextTabGroup)
+           .Build());
+ 
++  // BrowserLT: Ctrl+1..9 show Space 1..9, in the order of the Spaces.
++  static constexpr actions::ActionId kSwitchSpaceActions[] = {
++      kActionBrowserLtSwitchSpace1, kActionBrowserLtSwitchSpace2,
++      kActionBrowserLtSwitchSpace3, kActionBrowserLtSwitchSpace4,
++      kActionBrowserLtSwitchSpace5, kActionBrowserLtSwitchSpace6,
++      kActionBrowserLtSwitchSpace7, kActionBrowserLtSwitchSpace8,
++      kActionBrowserLtSwitchSpace9};
++  for (size_t i = 0; i < std::size(kSwitchSpaceActions); ++i) {
++    root_action_item_->AddChild(
++        actions::ActionItem::Builder(
++            base::BindRepeating(
++                [](BrowserWindowInterface* bwi, size_t index,
++                   actions::ActionItem* item,
++                   actions::ActionInvocationContext context) {
++                  browserlt::SpaceService* const spaces =
++                      browserlt::SpaceServiceFactory::GetForProfile(
++                          bwi->GetProfile());
++                  if (!spaces) {
++                    return;
++                  }
++                  const std::vector<browserlt::Space> all =
++                      spaces->GetSpaces();
++                  if (index < all.size()) {
++                    spaces->SwitchTo(bwi, all[index].id);
++                  }
++                },
++                bwi, i))
++            .SetActionId(kSwitchSpaceActions[i])
++            .Build());
++  }
++
+   root_action_item_->AddChild(
+       actions::ActionItem::Builder(
+           base::BindRepeating(
+--- a/chrome/browser/ui/cocoa/accelerators_cocoa.mm
++++ b/chrome/browser/ui/cocoa/accelerators_cocoa.mm
+@@ -46,12 +46,16 @@
+     {IDC_PASTE, ui::EF_COMMAND_DOWN, ui::VKEY_V},
+     {IDC_PRINT, ui::EF_COMMAND_DOWN, ui::VKEY_P},
+     {IDC_RESTORE_TAB, ui::EF_COMMAND_DOWN | ui::EF_SHIFT_DOWN, ui::VKEY_T},
+-    {IDC_SAVE_PAGE, ui::EF_COMMAND_DOWN, ui::VKEY_S},
++    // BrowserLT, as in Arc: Cmd+S shows or hides the sidebar (below) and
++    // saving a page is Cmd+Shift+S.
++    {IDC_SAVE_PAGE, ui::EF_COMMAND_DOWN | ui::EF_SHIFT_DOWN, ui::VKEY_S},
+     {IDC_SHOW_BOOKMARK_BAR, ui::EF_COMMAND_DOWN | ui::EF_SHIFT_DOWN,
+      ui::VKEY_B},
+     {IDC_SHOW_BOOKMARK_MANAGER, ui::EF_COMMAND_DOWN | ui::EF_ALT_DOWN,
+      ui::VKEY_B},
+-    {IDC_BOOKMARK_THIS_TAB, ui::EF_COMMAND_DOWN, ui::VKEY_D},
++    // BrowserLT, as in Arc: Cmd+D pins or unpins the tab
++    // (global_keyboard_shortcuts_mac.mm). "Bookmark this tab" keeps its
++    // menu entry, without a key.
+     {IDC_SHOW_DOWNLOADS, ui::EF_COMMAND_DOWN | ui::EF_SHIFT_DOWN, ui::VKEY_J},
+     {IDC_SHOW_HISTORY, ui::EF_COMMAND_DOWN, ui::VKEY_Y},
+     {IDC_VIEW_SOURCE, ui::EF_COMMAND_DOWN | ui::EF_ALT_DOWN, ui::VKEY_U},
+@@ -114,8 +118,7 @@
+      ui::VKEY_I},
+ #endif  // BUILDFLAG(GOOGLE_CHROME_BRANDING)
+     {IDC_TAB_SEARCH, ui::EF_COMMAND_DOWN | ui::EF_SHIFT_DOWN, ui::VKEY_A},
+-    {IDC_TOGGLE_VERTICAL_TABS_COLLAPSE, ui::EF_COMMAND_DOWN | ui::EF_SHIFT_DOWN,
+-     ui::VKEY_L},
++    {IDC_TOGGLE_VERTICAL_TABS_COLLAPSE, ui::EF_COMMAND_DOWN, ui::VKEY_S},
+     {IDC_NEW_SPLIT_TAB, ui::EF_COMMAND_DOWN | ui::EF_ALT_DOWN, ui::VKEY_N},
+ };
+ 
