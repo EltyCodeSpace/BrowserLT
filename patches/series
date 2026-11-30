@@ -1,0 +1,12 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+#
+# BrowserLT patch series, applied in order by scripts/build-macos.sh.
+# Paths are relative to this directory. Lines starting with # are ignored.
+browserlt/0001-branding.patch
+browserlt/0002-vertical-tabs-default-on.patch
+browserlt/0003-memory-saver-default-on.patch
+browserlt/0005-default-theme-color.patch
+browserlt/0006-own-profile-dir.patch
+browserlt/0007-subresource-filter-always-on.patch

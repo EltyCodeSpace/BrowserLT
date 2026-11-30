@@ -1,0 +1,257 @@
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+#
+# Built-in request blocking. Without Safe Browsing (safe_browsing_mode=0) no page
+# activation throttle exists, so add our own: BrowserLTPageActivationThrottle (new files
+# browserlt_page_activation_throttle.{h,cc}). Like SafeBrowsingPageActivationThrottle it
+# decides at WillProcessResponse, on the final URL after redirects, and notifies
+# SubresourceFilterObserverManager. Policy: http(s) only; Ads content setting "allow" for
+# the final URL turns the filter off for that page (kDisabled, URL_ALLOWLISTED, as upstream);
+# default or "block" enforces. Other schemes (chrome://, chrome-extension://, file://, data:)
+# get no notification and stay as they are without this patch (never enforced). Subframes,
+# fenced frames and about:blank inherit through the existing upstream paths.
+# The throttle only reads the Ads setting (new ProfileInteractionManager::GetAdsContentSetting).
+# It does not call ProfileInteractionManager::OnPageActivationComputed, which would write an
+# "activated" ADS_DATA (Preferences key subresource_filter_data) record per site and make
+# Site Settings label every site as on the ads blocklist. MaybeShowNotification returns early
+# without Safe Browsing: no "ads blocked" UI, and no ADS_DATA write through OnDidShowUI().
+# Page info (code-read, not observed): the Ads row shows only when ADS_DATA says "activated"
+# (page_info.cc ShouldShowPermission, ChromePageInfoDelegate::IsSubresourceFilterActivated),
+# so with no metadata written the row does not appear for filtered sites.
+# There is no UI to set "allow" yet (code-read): ungoogled hides the Site Settings Ads
+# category (shouldShow: () => false). The exception comes from Preferences or policy only.
+# Chromium files only get hooks: throttle manager (add throttle when database_manager_ is null;
+# early return in MaybeShowNotification), profile_interaction_manager (read-only accessor),
+# BUILD.gn (two sources). Blocks nothing until a ruleset is present (none is shipped yet).
+# Verified by tests/adblock/proof_macos.py (all modes) on 2026-11-28.
+--- a/components/subresource_filter/content/browser/BUILD.gn
++++ b/components/subresource_filter/content/browser/BUILD.gn
+@@ -12,6 +12,8 @@
+     "ad_tagging_utils.h",
+     "ads_intervention_manager.cc",
+     "ads_intervention_manager.h",
++    "browserlt_page_activation_throttle.cc",
++    "browserlt_page_activation_throttle.h",
+     "child_frame_navigation_filtering_throttle.cc",
+     "child_frame_navigation_filtering_throttle.h",
+     "content_activation_list_utils.cc",
+--- /dev/null
++++ b/components/subresource_filter/content/browser/browserlt_page_activation_throttle.cc
+@@ -0,0 +1,79 @@
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this
++// file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++#include "components/subresource_filter/content/browser/browserlt_page_activation_throttle.h"
++
++#include <memory>
++
++#include "base/check.h"
++#include "components/content_settings/core/common/content_settings.h"
++#include "components/subresource_filter/content/browser/profile_interaction_manager.h"
++#include "components/subresource_filter/content/browser/subresource_filter_observer_manager.h"
++#include "components/subresource_filter/content/browser/utils.h"
++#include "components/subresource_filter/core/mojom/subresource_filter.mojom.h"
++#include "content/public/browser/navigation_handle.h"
++#include "content/public/browser/navigation_throttle_registry.h"
++#include "url/gurl.h"
++
++namespace subresource_filter {
++
++// static
++void BrowserLTPageActivationThrottle::MaybeCreateAndAdd(
++    content::NavigationThrottleRegistry& registry,
++    ProfileInteractionManager* profile_interaction_manager) {
++  if (!IsInSubresourceFilterRoot(&registry.GetNavigationHandle())) {
++    return;
++  }
++  registry.AddThrottle(std::make_unique<BrowserLTPageActivationThrottle>(
++      registry, profile_interaction_manager));
++}
++
++BrowserLTPageActivationThrottle::BrowserLTPageActivationThrottle(
++    content::NavigationThrottleRegistry& registry,
++    ProfileInteractionManager* profile_interaction_manager)
++    : NavigationThrottle(registry),
++      profile_interaction_manager_(profile_interaction_manager->AsWeakPtr()) {
++  CHECK(IsInSubresourceFilterRoot(&registry.GetNavigationHandle()));
++}
++
++BrowserLTPageActivationThrottle::~BrowserLTPageActivationThrottle() = default;
++
++content::NavigationThrottle::ThrottleCheckResult
++BrowserLTPageActivationThrottle::WillProcessResponse() {
++  // By now GetURL() is the final URL after any redirects, the same point at
++  // which SafeBrowsingPageActivationThrottle decides.
++  const GURL& url = navigation_handle()->GetURL();
++
++  // Only web pages are filtered, as upstream only finds a matching
++  // configuration for http(s) URLs. Anything else (chrome://,
++  // chrome-extension://, file://, data:) is left as it is without this
++  // throttle: never enforced.
++  if (!url.SchemeIsHTTPOrHTTPS() || !profile_interaction_manager_) {
++    return PROCEED;
++  }
++
++  mojom::ActivationState state;
++  if (profile_interaction_manager_->GetAdsContentSetting(url) ==
++      CONTENT_SETTING_ALLOW) {
++    // The user allowed ads on this site: turn the filter off for the page,
++    // as upstream does for an allowlisted site (URL_ALLOWLISTED).
++    state.activation_level = mojom::ActivationLevel::kDisabled;
++    state.disabled_reason =
++        mojom::SubresourceFilterDisabledReason::kUrlAllowlisted;
++  } else {
++    // Default (block) or explicit block: enforce.
++    state.activation_level = mojom::ActivationLevel::kEnabled;
++  }
++
++  SubresourceFilterObserverManager::FromWebContents(
++      navigation_handle()->GetWebContents())
++      ->NotifyPageActivationComputed(navigation_handle(), state);
++  return PROCEED;
++}
++
++const char* BrowserLTPageActivationThrottle::GetNameForLogging() {
++  return "BrowserLTPageActivationThrottle";
++}
++
++}  // namespace subresource_filter
+--- /dev/null
++++ b/components/subresource_filter/content/browser/browserlt_page_activation_throttle.h
+@@ -0,0 +1,58 @@
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this
++// file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++#ifndef COMPONENTS_SUBRESOURCE_FILTER_CONTENT_BROWSER_BROWSERLT_PAGE_ACTIVATION_THROTTLE_H_
++#define COMPONENTS_SUBRESOURCE_FILTER_CONTENT_BROWSER_BROWSERLT_PAGE_ACTIVATION_THROTTLE_H_
++
++#include "base/memory/weak_ptr.h"
++#include "content/public/browser/navigation_throttle.h"
++
++namespace content {
++class NavigationThrottleRegistry;
++}  // namespace content
++
++namespace subresource_filter {
++
++class ProfileInteractionManager;
++
++// BrowserLT built-in request blocking. Takes the place of
++// SafeBrowsingPageActivationThrottle when Safe Browsing is compiled out
++// (safe_browsing_mode=0): at WillProcessResponse, on the final URL after
++// redirects, it enforces the subresource filter on every http(s) page unless
++// the site's Ads content setting is "allow". It only reads that setting and
++// never writes site metadata (ADS_DATA).
++class BrowserLTPageActivationThrottle final
++    : public content::NavigationThrottle {
++ public:
++  // Adds the throttle to subresource filter root navigations (outermost main
++  // frames and fenced frame roots). Other frames inherit activation from their
++  // parent through the existing upstream paths.
++  static void MaybeCreateAndAdd(
++      content::NavigationThrottleRegistry& registry,
++      ProfileInteractionManager* profile_interaction_manager);
++
++  BrowserLTPageActivationThrottle(
++      content::NavigationThrottleRegistry& registry,
++      ProfileInteractionManager* profile_interaction_manager);
++
++  BrowserLTPageActivationThrottle(const BrowserLTPageActivationThrottle&) =
++      delete;
++  BrowserLTPageActivationThrottle& operator=(
++      const BrowserLTPageActivationThrottle&) = delete;
++
++  ~BrowserLTPageActivationThrottle() override;
++
++  // content::NavigationThrottle:
++  ThrottleCheckResult WillProcessResponse() override;
++  const char* GetNameForLogging() override;
++
++ private:
++  // Owned by the page's throttle manager, which can go away while a
++  // navigation is still in flight.
++  base::WeakPtr<ProfileInteractionManager> profile_interaction_manager_;
++};
++
++}  // namespace subresource_filter
++
++#endif  // COMPONENTS_SUBRESOURCE_FILTER_CONTENT_BROWSER_BROWSERLT_PAGE_ACTIVATION_THROTTLE_H_
+--- a/components/subresource_filter/content/browser/content_subresource_filter_throttle_manager.cc
++++ b/components/subresource_filter/content/browser/content_subresource_filter_throttle_manager.cc
+@@ -19,6 +19,7 @@
+ #include "base/tracing/protos/chrome_track_event.pbzero.h"
+ #include "components/subresource_filter/content/browser/activation_state_computing_navigation_throttle.h"
+ #include "components/subresource_filter/content/browser/ad_tagging_utils.h"
++#include "components/subresource_filter/content/browser/browserlt_page_activation_throttle.h"
+ #include "components/subresource_filter/content/browser/content_subresource_filter_web_contents_helper.h"
+ #include "components/subresource_filter/content/browser/page_load_statistics.h"
+ #include "components/subresource_filter/content/browser/profile_interaction_manager.h"
+@@ -585,6 +586,10 @@
+   if (IsInSubresourceFilterRoot(&navigation_handle) && database_manager_) {
+     registry.AddThrottle(std::make_unique<SafeBrowsingPageActivationThrottle>(
+         registry, profile_interaction_manager_.get(), database_manager_));
++  } else if (!database_manager_) {
++    // BrowserLT: built-in request blocking without Safe Browsing.
++    BrowserLTPageActivationThrottle::MaybeCreateAndAdd(
++        registry, profile_interaction_manager_.get());
+   }
+ 
+   if (!dealer_handle_) {
+@@ -733,6 +738,12 @@
+   CHECK(page_);
+   CHECK_EQ(&GetSubresourceFilterRootPage(frame_host), page_);
+ 
++  // BrowserLT: no "ads blocked" UI for built-in blocking. Showing it would
++  // also write site metadata (ADS_DATA) through OnDidShowUI().
++  if (!database_manager_) {
++    return;
++  }
++
+   if (current_committed_load_has_notified_disallowed_load_) {
+     return;
+   }
+--- a/components/subresource_filter/content/browser/profile_interaction_manager.cc
++++ b/components/subresource_filter/content/browser/profile_interaction_manager.cc
+@@ -172,6 +172,11 @@
+   return profile_context_->cookie_settings();
+ }
+ 
++ContentSetting ProfileInteractionManager::GetAdsContentSetting(
++    const GURL& url) {
++  return profile_context_->settings_manager()->GetSitePermission(url);
++}
++
+ base::WeakPtr<safe_browsing::V5GetHashProtocolManager>
+ ProfileInteractionManager::GetV5GetHashProtocolManager() {
+   return profile_context_ ? profile_context_->GetV5GetHashProtocolManager()
+--- a/components/subresource_filter/content/browser/profile_interaction_manager.h
++++ b/components/subresource_filter/content/browser/profile_interaction_manager.h
+@@ -7,6 +7,7 @@
+ 
+ #include "base/memory/raw_ptr.h"
+ #include "build/build_config.h"
++#include "components/content_settings/core/common/content_settings.h"
+ #include "components/subresource_filter/content/browser/safe_browsing_page_activation_throttle.h"
+ #include "components/subresource_filter/core/common/activation_decision.h"
+ #include "components/subresource_filter/core/mojom/subresource_filter.mojom.h"
+@@ -15,6 +16,8 @@
+ #include "components/subresource_filter/content/browser/ads_blocked_message_delegate.h"
+ #endif
+ 
++class GURL;
++
+ namespace content {
+ class Page;
+ class RenderFrameHost;
+@@ -83,6 +86,10 @@
+ 
+   content_settings::CookieSettings* GetCookieSettings();
+ 
++  // BrowserLT: the site's Ads content setting, read without writing site
++  // metadata. Used by BrowserLTPageActivationThrottle.
++  ContentSetting GetAdsContentSetting(const GURL& url);
++
+  private:
+   content::WebContents* GetWebContents();
+ 
