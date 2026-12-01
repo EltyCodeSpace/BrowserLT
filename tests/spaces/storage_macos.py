@@ -31,17 +31,29 @@ after a kill, Work's page reads Work's cookie, Personal's reads Personal's,
 and every tab is in its Space's storage again.
 Run 3, switched off: a second Space shares Personal's cookie and no
 tab is outside the profile's own storage.
+Run 4, the owner's startup crash of 2026-12-01: Spaces and tabs made with
+Space storage switched off (a pinned tab in Work; done three times: Work
+shown with a page of its group active, Work shown with the pinned tab
+active (a pinned active tab is not active after any restart, existing
+behaviour, not checked), and Personal shown so that Work's pinned tab is put
+away in Work's group and has to be pinned again as its copy), a normal quit, then a start with it on. The browser stays up (no
+crash report for its process); Work keeps its pages, its pinned tab and its
+active page, now in Work's own storage (reopened, the owner's choice
+"Heropenen per Space"); Personal's tabs are unchanged; a second restart is
+clean too. Read over DevTools from one Personal tab, so that nothing is
+activated (chromedriver would activate the tab it talks to).
 
   - Deleting Work opens its pages again in Personal, in the profile's
     storage, without Work's cookie.
 Not covered: extensions, downloads, service workers, clearing browsing data,
 that a deleted Space's files are removed from disk, what a person sees.
 
-Usage: storage_macos.py <app bundle> <chromedriver>
+Usage: storage_macos.py <app bundle> <chromedriver> [--only-run-4]
 Exit 0 pass, 1 a check failed, 2 the test could not run.
 """
 
 import http.server
+import json
 import pathlib
 import plistlib
 import shutil
@@ -54,6 +66,7 @@ import urllib.request
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import spaces_macos as T  # noqa: E402
+import sleeping_macos as S  # noqa: E402
 
 OFF = "--disable-features=LtSpaceStorage"
 RESTORE_TAB, DUPLICATE_TAB = 34028, None    # filled in main() from the tree's ids if given
@@ -319,9 +332,200 @@ def run_off(c, s, site):
             and all(t["storage"] == "" for t in st["window"]["tabs"]), st["spaces"])
 
 
+DIAG = pathlib.Path.home() / "Library/Logs/DiagnosticReports"
+# After a crash at launch macOS asks "reopen windows?" in a modal that blocks
+# the next start. For this process only; no defaults are written.
+NO_REOPEN_ALERT = ("-ApplePersistenceIgnoreState", "YES")
+
+
+def crash_reports_of(pid, before):
+    found = []
+    for f in DIAG.glob("LT Browser-*.ips"):
+        if f.name in before:
+            continue
+        try:
+            head, body = f.read_text().split("\n", 1)
+            if json.loads(body).get("pid") == pid:
+                found.append(f.name)
+        except (OSError, ValueError):
+            pass
+    return found
+
+
+def start_watched(binary, profile, extra=()):
+    """Starts the browser as a person does and gives it 10 s. Returns
+    (alive, exit code and crash reports of its process, DevTools port).
+    macOS writes no report for a crash that repeats soon after another, so
+    `alive` is what counts; a CHECK ends the process with exit code -5."""
+    before = {f.name for f in DIAG.glob("LT Browser-*.ips")}
+    port = T.free_port()
+    proc = subprocess.Popen([str(binary), f"--user-data-dir={profile}", "--use-mock-keychain",
+                             "--no-first-run", f"--remote-debugging-port={port}", *extra,
+                             *NO_REOPEN_ALERT],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    time.sleep(10)
+    alive = proc.poll() is None
+    time.sleep(2)                              # the crash reporter writes late
+    return alive, (proc.returncode, crash_reports_of(proc.pid, before)), port
+
+
+def read_over_devtools(c, port, url, when, query=""):
+    """The debug page's JSON, loaded over DevTools in a page on `url` (with
+    the action in `query`, if any; the page is then put back on the plain
+    debug page, so that a restore does not run the action again). Activates
+    nothing."""
+    with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=30) as resp:
+        targets = [t for t in json.loads(resp.read()) if t.get("type") == "page"]
+    found = [t for t in targets if t.get("url") == url]
+    # The debug page may be open in more than one Personal tab; any will do.
+    c.need(f"{when}: the window has its tabs (a page on {url})",
+           len(found) == 1 or (found and url == T.INTERNALS), [t.get("url") for t in targets])
+    if not query:
+        return S.read_state(found[0]["webSocketDebuggerUrl"])
+    devtools = S.DevTools(found[0]["webSocketDebuggerUrl"])
+    try:
+        devtools.command("Runtime.evaluate", {"expression": "window.ltOld = 1"})
+        devtools.command("Page.navigate", {"url": T.INTERNALS + query})
+        for _ in range(80):
+            value = devtools.command("Runtime.evaluate", {
+                "expression": "window.ltOld === undefined && document.readyState === 'complete'"
+                              " ? document.body.innerText : ''",
+                "returnByValue": True})["result"].get("value")
+            if value:
+                devtools.command("Page.navigate", {"url": T.INTERNALS})
+                return json.loads(value)
+            time.sleep(0.25)
+        raise RuntimeError("the debug page did not load")
+    finally:
+        devtools.close()
+
+
+def migration_setup(c, s, site, active):
+    """With Space storage off: Personal /m/p1 /m/p2 and a probe tab; Work
+    /m/w1 /m/w2 and pinned /m/w-pin. `active` is the active tab at the quit:
+    a Work page (Work shown) or /m/p2 (Personal shown, Work's pinned tab put
+    away into Work's group)."""
+    h0 = s.handles()[0]
+    s.go(h0, site + "/m/p1")
+    hp = s.new_tab(h0)
+    s.go(hp, site + "/m/p2")
+    hprobe = s.new_tab(h0)
+    s.go(hprobe, site + "/m/probe")
+    hd = s.new_tab(h0)
+    work = s.state(hd, "?create=Work")["action"]["created"]
+    known = set(s.handles())
+    s.state(hd, f"?switch={work}")
+    hw = s.new_handle(known)
+    s.go(hw, site + "/m/w1")
+    handles = {"/m/w1": hw, "/m/w2": s.new_tab(hw), "/m/w-pin": s.new_tab(hw), "/m/p2": hp}
+    s.go(handles["/m/w2"], site + "/m/w2")
+    s.go(handles["/m/w-pin"], site + "/m/w-pin")
+    hx = s.new_tab(hw)
+    st = s.state(hx)
+    s.state(hx, f"?pin={next(i for i, t in enumerate(st['window']['tabs']) if t['url'] == site + '/m/w-pin')}")
+    st = s.state(hx)
+    s.close(hx)
+    c.need("with storage off: Work shown with /m/w1 /m/w2 and pinned /m/w-pin, every tab in the profile's storage",
+           st["space_storage"] is False and st["window"]["active_space"] == work
+           and T.pages(T.space(st, "Work"), site) == ["/m/w1", "/m/w2"]
+           and [t["url"] for t in st["window"]["tabs"] if t["pinned"]] == [site + "/m/w-pin"]
+           and all(t["storage"] == "" for t in st["window"]["tabs"]), st)
+    # The active tab at the quit. Activating a Personal tab shows Personal,
+    # and Work's pinned tab is put away into Work's group.
+    s.use(handles[active])
+    return work
+
+
+def in_order(st, space, site):
+    """The local pages of a Space's group, in tab strip order (the probe tab
+    left out)."""
+    return [t["url"][len(site):] for t in st["window"]["tabs"]
+            if space and t["group"] == space["group"] and not t["pinned"]
+            and t["url"].startswith(site) and t["url"] != site + "/m/probe"]
+
+
+def migration_check(c, st, site, work, when, shown, work_order, pinned_pages, active):
+    w, p = T.space(st, "Work"), T.space(st, "Personal")
+    storage = w["storage"] if w else None
+    c.check(f"{when}: Work has a storage of its own now", st["space_storage"] is True
+            and isinstance(storage, str) and len(storage) == 16, st["spaces"])
+    shown_id = work if shown == "Work" else p["id"]
+    c.check(f"{when}: {shown} is shown", st["window"]["active_space"] == shown_id, st["window"]["active_space"])
+    c.check(f"{when}: Work kept its pages, in order {work_order}, in Work's storage",
+            in_order(st, w, site) == work_order and len(w["tabs"]) == len(work_order)
+            and all(t["storage"] == storage for t in w["tabs"]), w["tabs"])
+    pinned = [t for t in st["window"]["tabs"] if t["pinned"]]
+    c.check(f"{when}: the pinned tabs on screen are {pinned_pages}, in Work's storage",
+            [t["url"][len(site):] for t in pinned] == pinned_pages
+            and all(t["storage"] == storage for t in pinned), pinned)
+    if active:
+        now = [t["url"] for t in st["window"]["tabs"] if t["active"]]
+        c.check(f"{when}: the active page ({active}) is still the active tab", now == [site + active], now)
+    c.check(f"{when}: Personal's tabs are unchanged, in order, in the profile's storage",
+            in_order(st, p, site) == ["/m/p1", "/m/p2"]
+            and all(t["storage"] == "" for t in p["tabs"]), p["tabs"])
+    c.check(f"{when}: every tab is in the storage of its Space", tabs_match_spaces(st) == [],
+            tabs_match_spaces(st))
+
+
+# Per variant: the active tab at the quit, and per start what must hold:
+# (shown Space, Work's group in order, pinned tabs on screen, active page).
+MIGRATIONS = (
+    ("/m/w1", [("Work", ["/m/w1", "/m/w2"], ["/m/w-pin"], "/m/w1")] * 2),
+    # A pinned tab that was active is not active after any restart, also
+    # with Space storage on throughout (seen 2026-12-01, before this fix was
+    # involved): session restore puts the window back into focus mode, which
+    # activates a tab of the group. That is existing restore behaviour, not a
+    # result of the reopen. Then /m/w1, the first, is the active one.
+    ("/m/w-pin", [("Work", ["/m/w1", "/m/w2"], ["/m/w-pin"], "/m/w1")] * 2),
+    # Personal shown: Work's pinned tab is put away at the front of Work's
+    # group (StashPins), and its copy must take its place in the list of
+    # put-away pins: after the first start's checks the test shows Work,
+    # which must pin the copy. So the second start finds Work shown. The
+    # active tab is not checked: activating /m/p2 shows Personal, and
+    # entering its focus mode activates a tab of the group of its own choice
+    # (seen: the debug page tab), before the quit.
+    ("/m/p2", [("Personal", ["/m/w-pin", "/m/w1", "/m/w2"], [], None),
+               ("Work", ["/m/w1", "/m/w2"], ["/m/w-pin"], None)]),
+)
+
+
+def run_migration(c, base, binary, profile, site, active, expected):
+    s = start(binary, profile, base, (OFF, *NO_REOPEN_ALERT))
+    try:
+        work = migration_setup(c, s, site, active)
+        # The saved tab group service saves the groups, and the session
+        # their saved ids, within seconds; that is what made the start crash.
+        time.sleep(15)
+    finally:
+        T.stop_browser(profile)
+    probe = site + "/m/probe"
+    for number, (shown, order, pins, now) in zip(("first", "second"), expected):
+        when = f"{number} start with storage on ({active} active at the quit)"
+        alive, (code, crashes), port = start_watched(binary, profile)
+        try:
+            c.need(f"{when}: the browser stays up and leaves no crash report",
+                   alive and not crashes, {"alive": alive, "exit": code, "reports": crashes})
+            st = read_over_devtools(c, port, probe, when)
+            migration_check(c, st, site, work, when, shown, order, pins, now)
+            probe = T.INTERNALS                # the probe tab now shows the debug page
+            if shown == "Personal":
+                st = read_over_devtools(c, port, probe, when, f"?switch={work}")
+                time.sleep(2)
+                st = read_over_devtools(c, port, probe, when)
+                migration_check(c, st, site, work, f"{when}, then Work shown", "Work",
+                                ["/m/w1", "/m/w2"], ["/m/w-pin"], None)
+            time.sleep(5)                      # let the session be written
+        finally:
+            subprocess.run(["pkill", "-TERM", "-f", f"user-data-dir={profile}"], check=False)
+            if not T.wait_for_exit(profile):
+                raise RuntimeError("the browser did not quit")
+
+
 def main(argv):
     global RESTORE_TAB, DUPLICATE_TAB
-    if len(argv) != 3:
+    only_4 = argv[3:] == ["--only-run-4"]
+    if len(argv) != 3 and not only_4:
         print(__doc__, file=sys.stderr)
         return 2
     app, driver = (pathlib.Path(p).resolve() for p in argv[1:3])
@@ -339,7 +543,7 @@ def main(argv):
         print(f"storage: {app} is already running; quit it first", file=sys.stderr)
         return 2
     work = pathlib.Path(tempfile.mkdtemp(prefix="browserlt-storage-"))
-    profiles = [work / f"profile{n}" for n in (1, 2, 3)]
+    profiles = [work / f"profile{n}" for n in (1, 2, 3, 4, 5, 6)]
     c = T.Checks()
     driver_proc = server = None
     try:
@@ -353,8 +557,8 @@ def main(argv):
         time.sleep(2)
         base = f"http://127.0.0.1:{dport}"
 
-        for name, profile, extra, run in (("1", profiles[0], (), run_live),
-                                          ("3 (switch off)", profiles[2], (OFF,), run_off)):
+        for name, profile, extra, run in (() if only_4 else (
+                ("1", profiles[0], (), run_live), ("3 (switch off)", profiles[2], (OFF,), run_off))):
             print(f"-- run {name}")
             del seen[:]
             s = T.Session(base, binary, profile, extra)
@@ -374,6 +578,8 @@ def main(argv):
         del seen[:]
         profile = profiles[1]
         try:
+            if only_4:
+                raise T.Failed("skipped")
             s = start(binary, profile, base, ())
             try:
                 storage = restart_setup(c, s, site)
@@ -397,6 +603,12 @@ def main(argv):
                 T.stop_browser(profile)
         except T.Failed:
             pass
+        for profile, (active, expected) in zip(profiles[3:], MIGRATIONS):
+            print(f"-- run 4 (Spaces made with storage off, started with it on; {active} active)")
+            try:
+                run_migration(c, base, binary, profile, site, active, expected)
+            except T.Failed:
+                pass
         print(f"storage: {'PASS' if not c.failed else f'FAIL ({c.failed} checks)'}")
         return 0 if not c.failed else 1
     except Exception as e:

@@ -87,8 +87,10 @@
 #    "reopen closed tab" and "duplicate tab".
 # Consequences to know:
 #  - Tabs of a Space made before the switch was on are pages in the
-#    profile's storage: with the switch on they are moved to Personal, where
-#    their logins are. The Space keeps its name and colour and starts empty.
+#    profile's storage. Until 2026-12-01 they were moved to Personal (and the
+#    browser crashed on that at every start, see the note at the end); now
+#    they are opened again in their own Space's storage, see the note at the
+#    end. Their logins in that Space are gone.
 #  - sessionStorage of a tab outside the profile's storage is not kept over
 #    a restart (Chromium saves it for the default partition only).
 #  - Each Space with tabs has its own network context and its pages never
@@ -103,6 +105,31 @@
 # window turned into a tab. (Most of these features have no server to talk to
 # in this build.) Clear-on-exit for "session only" cookies covers the
 # profile's storage only.
+# 2026-12-01, the owner's choice "Heropenen per Space" (after the startup
+# crash, see patch 0010): a tab found in the group of a Space whose storage is
+# not the one its page is in is no longer moved to the Space of its storage.
+# It is opened again in its own Space's storage: a new tab at the same place
+# in the same group, with the same address, pinned when it was (also a pinned
+# tab put away while its Space is not shown), active when it was; then the old
+# tab is closed. Its back/forward history and its logins for that page are
+# lost. The same holds for a pinned tab on screen whose page is not in the
+# shown Space's storage (it was left alone before). This applies to every
+# such tab, not only at startup: a tab that reopen-closed-tab, a drag or
+# focus mode puts into another Space's group loses its logins there too.
+# Deleting a Space (ReopenTabsInFirstSpace) is unchanged. Should a tab not
+# open in the Space's storage after all, the copy is closed (in whatever
+# window it went to) and the old tab is kept. A tab is copied at most once:
+# a page with a beforeunload handler may ask before it closes, and stays
+# open (next to its copy) when the person chooses to stay. Verified 2026-12-01 on build/LT Browser-test.app:
+# tests/spaces/storage_macos.py run 4 (crashed before the fix, PASS after,
+# two starts each, Work shown or Personal shown at the quit). Only the
+# restart path was verified: not a tab dragged or reopened (reopen closed
+# tab) into another Space's group, and not the beforeunload case (a restored
+# page has had no user gesture, so it never asks). Not verified either: a
+# pinned tab that was active stays active, because after any restart a
+# pinned active tab is no longer the active one (session restore enters
+# focus mode, which activates a tab of the group; also with storage on
+# throughout, so not a result of the reopen).
 --- a/chrome/browser/browsing_data/BUILD.gn
 +++ b/chrome/browser/browsing_data/BUILD.gn
 @@ -97,6 +97,7 @@

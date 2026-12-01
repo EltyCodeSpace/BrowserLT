@@ -261,9 +261,27 @@
 #    RenameSpace in a running browser (only the unit tests cover them, and
 #    those were not run).
 #  - Sleeping tabs with two Spaces (Task 3 Step 4, the 16-minute test).
+# Command bar (plan 1c, patch 0015): the debug page's ?command= also runs IDC_LT_COMMAND_BAR and IDC_LT_COMMAND_BAR_EDIT, for the command bar's checks.
+# 2026-12-01, startup crash fix (the owner's crash of 17:49): session restore
+# asks the saved tab group service (TabGroupSyncService) to connect every
+# restored tab group; before that service has started the requests wait and
+# run when it starts (70-130 ms later). The service emptied a restored group
+# before that (it moved the tabs of a Space made with Space storage off), and
+# the waiting connect then hit CHECK(browser) in
+# tab_group_sync_delegate_desktop.cc:81, on every start. Now the service
+# observes TabGroupSyncService (Observer::OnInitialized(), which AddObserver()
+# also calls at once when the service has started; it runs after the waiting
+# connects) and changes no tab's group before that: Reconcile() waits and is
+# scheduled again from OnInitialized(), SwitchTo() and DeleteSpace() do
+# nothing: a switch or delete asked for in that time (the first 100 ms or so
+# after a start) is dropped, not done later. A profile without that service
+# (tab group sync off) behaves as before. The factory DependsOn() the
+# TabGroupSyncServiceFactory; BUILD.gn has two deps more. Chromium's CHECK is
+# unchanged. For what happens to a tab in the wrong storage see patch 0014
+# (MoveMisplacedTabs() is now ReopenMisplacedTabs()).
 --- /dev/null
 +++ b/chrome/browser/browserlt/spaces/BUILD.gn
-@@ -0,0 +1,70 @@
+@@ -0,0 +1,72 @@
 +# This Source Code Form is subject to the terms of the Mozilla Public
 +# License, v. 2.0. If a copy of the MPL was not distributed with this
 +# file, You can obtain one at https://mozilla.org/MPL/2.0/.
@@ -294,6 +312,7 @@
 +    "//chrome/browser/browserlt/storage",
 +    "//chrome/browser/resource_coordinator",
 +    "//chrome/browser/sessions",
++    "//chrome/browser/tab_group_sync:factories",
 +    "//chrome/browser/ui:browser_commands",
 +    "//chrome/browser/ui:browser_tabstrip",
 +    "//chrome/browser/ui:ui_features",
@@ -305,6 +324,7 @@
 +    "//components/performance_manager",
 +    "//components/pref_registry",
 +    "//components/prefs",
++    "//components/saved_tab_groups/public",
 +    "//components/tabs:public",
 +    "//net",
 +    "//ui/gfx/range",
@@ -336,7 +356,7 @@
 +}
 --- /dev/null
 +++ b/chrome/browser/browserlt/spaces/space_service.cc
-@@ -0,0 +1,1030 @@
+@@ -0,0 +1,1163 @@
 +// This Source Code Form is subject to the terms of the Mozilla Public
 +// License, v. 2.0. If a copy of the MPL was not distributed with this
 +// file, You can obtain one at https://mozilla.org/MPL/2.0/.
@@ -354,6 +374,7 @@
 +#include "base/auto_reset.h"
 +#include "base/location.h"
 +#include "base/rand_util.h"
++#include "base/scoped_observation.h"
 +#include "base/strings/string_number_conversions.h"
 +#include "base/strings/string_util.h"
 +#include "base/strings/stringprintf.h"
@@ -366,6 +387,7 @@
 +#include "chrome/browser/browserlt/storage/space_storage.h"
 +#include "chrome/browser/profiles/profile.h"
 +#include "chrome/browser/sessions/session_restore.h"
++#include "chrome/browser/tab_group_sync/tab_group_sync_service_factory.h"
 +#include "chrome/browser/ui/browser_tabstrip.h"
 +#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 +#include "chrome/browser/ui/browser_window/public/browser_window_interface_iterator.h"
@@ -378,11 +400,13 @@
 +#include "chrome/common/webui_url_constants.h"
 +#include "components/performance_manager/public/decorators/page_live_state_decorator.h"
 +#include "components/prefs/pref_service.h"
++#include "components/saved_tab_groups/public/tab_group_sync_service.h"
 +#include "components/tab_groups/tab_group_color.h"
 +#include "components/tab_groups/tab_group_visual_data.h"
 +#include "components/tabs/public/tab_group.h"
 +#include "components/tabs/public/tab_interface.h"
 +#include "content/public/browser/url_data_source.h"
++#include "content/public/browser/web_contents.h"
 +#include "ui/gfx/range/range.h"
 +#include "url/gurl.h"
 +
@@ -437,6 +461,26 @@
 +         !model->group_model()->GetTabGroup(group)->ListTabs().is_empty();
 +}
 +
++// Closes `contents` in whatever window it is in.
++void CloseCopyAnywhere(content::WebContents* contents) {
++  for (BrowserWindowInterface* const window : GetAllBrowserWindowInterfaces()) {
++    TabStripModel* const tab_strip = window->GetTabStripModel();
++    const int index = tab_strip->GetIndexOfWebContents(contents);
++    if (index != TabStripModel::kNoTab) {
++      tab_strip->CloseWebContentsAt(index, TabCloseTypes::CLOSE_NONE);
++      return;
++    }
++  }
++}
++
++// The address to open again for a tab's page. A restored tab that has not
++// loaded yet has no committed page, only the restored entry, which is what
++// GetVisibleURL() gives.
++GURL PageAddress(content::WebContents* contents) {
++  const GURL visible = contents->GetVisibleURL();
++  return visible.is_empty() ? contents->GetLastCommittedURL() : visible;
++}
++
 +}  // namespace
 +
 +base::span<const SpaceColour> GetSpaceColours() {
@@ -486,7 +530,36 @@
 +  base::CallbackListSubscription did_close_;
 +};
 +
++// Tells the service when the profile's saved tab group service has started.
++// See SpaceService::groups_may_change_.
++class SpaceService::SyncWatch
++    : public tab_groups::TabGroupSyncService::Observer {
++ public:
++  SyncWatch(SpaceService* service, tab_groups::TabGroupSyncService* sync)
++      : service_(service) {
++    // Calls OnInitialized() at once when the service has started already.
++    observation_.Observe(sync);
++  }
++  ~SyncWatch() override = default;
++
++  // tab_groups::TabGroupSyncService::Observer:
++  void OnInitialized() override { service_->OnTabGroupSyncReady(); }
++  void OnWillBeDestroyed() override { observation_.Reset(); }
++
++ private:
++  const raw_ptr<SpaceService> service_;
++  base::ScopedObservation<tab_groups::TabGroupSyncService,
++                          tab_groups::TabGroupSyncService::Observer>
++      observation_{this};
++};
++
 +SpaceService::SpaceService(Profile* profile) : profile_(profile) {
++  if (tab_groups::TabGroupSyncService* const sync =
++          tab_groups::TabGroupSyncServiceFactory::GetForProfile(profile)) {
++    sync_watch_ = std::make_unique<SyncWatch>(this, sync);
++  } else {
++    groups_may_change_ = true;  // Nothing will connect groups.
++  }
 +  Load();
 +  if (spaces_.empty()) {
 +    spaces_.push_back({next_id_++, kPersonalSpaceName, kDefaultSpaceColor,
@@ -564,6 +637,9 @@
 +}
 +
 +void SpaceService::DeleteSpace(SpaceId id) {
++  if (!groups_may_change_) {
++    return;
++  }
 +  const auto it = std::ranges::find(spaces_, id, &Space::id);
 +  if (it == spaces_.end() || it == spaces_.begin()) {
 +    return;
@@ -619,7 +695,7 @@
 +}
 +
 +void SpaceService::SwitchTo(BrowserWindowInterface* window, SpaceId id) {
-+  if (!CanUse(window) || !Find(id) || !Adopt(window)) {
++  if (!groups_may_change_ || !CanUse(window) || !Find(id) || !Adopt(window)) {
 +    return;
 +  }
 +  TabStripModel* const tab_strip = model();
@@ -711,6 +787,7 @@
 +
 +void SpaceService::Shutdown() {
 +  weak_factory_.InvalidateWeakPtrs();
++  sync_watch_.reset();
 +  session_restored_ = {};
 +  pref_registrar_.RemoveAll();
 +  stashed_pins_.clear();
@@ -807,44 +884,104 @@
 +  }
 +}
 +
-+bool SpaceService::MoveMisplacedTabs() {
++bool SpaceService::ReopenMisplacedTabs() {
 +  if (!base::FeatureList::IsEnabled(kLtSpaceStorage)) {
 +    return false;
 +  }
 +  TabStripModel* const tab_strip = model();
-+  for (Space& space : spaces_) {
++  std::erase_if(handled_, [](const tabs::TabHandle& handle) {
++    return !handle.Get();
++  });
++  struct Misplaced {
++    tabs::TabHandle tab;
++    SpaceId space;
++    bool pinned;
++  };
++  std::vector<Misplaced> misplaced;
++  const auto add_if_misplaced = [&](int index, const Space& space,
++                                    bool pinned) {
++    tabs::TabInterface* const tab = tab_strip->GetTabAtIndex(index);
++    if (StorageOf(tab->GetContents()) != space.storage &&
++        !std::ranges::contains(handled_, tab->GetHandle())) {
++      misplaced.push_back({tab->GetHandle(), space.id, pinned});
++    }
++  };
++  // The pinned tabs on screen belong to the Space that is shown.
++  if (const Space* const shown = Find(window_->active)) {
++    for (int i = 0; i < tab_strip->IndexOfFirstNonPinnedTab(); ++i) {
++      add_if_misplaced(i, *shown, /*pinned=*/true);
++    }
++  }
++  for (const Space& space : spaces_) {
 +    if (!HasTabs(space)) {
 +      continue;
 +    }
-+    for (Space& home : spaces_) {
-+      if (home.storage == space.storage) {
-+        continue;
-+      }
-+      std::vector<int> indices;
-+      const gfx::Range range =
-+          tab_strip->group_model()->GetTabGroup(space.group)->ListTabs();
-+      for (size_t i = range.start(); i < range.end(); ++i) {
-+        if (StorageOf(tab_strip->GetWebContentsAt(static_cast<int>(i))) ==
-+            home.storage) {
-+          indices.push_back(static_cast<int>(i));
-+        }
-+      }
-+      if (indices.empty()) {
-+        continue;
-+      }
-+      // Tabs may not leave the group that is in focus mode.
-+      tab_strip->ExitFocusMode();
-+      if (HasTabs(home)) {
-+        tab_strip->AddToExistingGroup(indices, home.group,
-+                                      /*add_to_end=*/true);
-+      } else {
-+        home.group = tab_strip->AddToNewGroup(indices);
-+        UpdateGroupTitle(home);
-+      }
-+      return true;
++    const gfx::Range range =
++        tab_strip->group_model()->GetTabGroup(space.group)->ListTabs();
++    for (size_t i = range.start(); i < range.end(); ++i) {
++      add_if_misplaced(static_cast<int>(i), space, /*pinned=*/false);
 +    }
 +  }
-+  return false;
++  if (misplaced.empty()) {
++    return false;
++  }
++  // Outside focus mode, so that a tab can be added to a group that is not
++  // shown. The caller enters focus mode again.
++  tab_strip->ExitFocusMode();
++  for (const Misplaced& entry : misplaced) {
++    tabs::TabInterface* const old = entry.tab.Get();
++    const Space* const space = Find(entry.space);
++    const int index =
++        old ? tab_strip->GetIndexOfTab(old) : TabStripModel::kNoTab;
++    if (!space || index == TabStripModel::kNoTab ||
++        old->IsPinned() != entry.pinned ||
++        (!entry.pinned && old->GetGroup() != space->group)) {
++      continue;  // Gone or moved since it was found.
++    }
++    const bool active = tab_strip->active_index() == index;
++    content::WebContents* copy = nullptr;
++    {
++      // The copy is created in this Space's storage (StorageForNewTab()).
++      base::AutoReset<SpaceId> for_space(&new_tab_space_, space->id);
++      copy = chrome::AddAndReturnTabAt(
++          window_->window(), PageAddress(old->GetContents()), index,
++          /*foreground=*/active,
++          entry.pinned ? std::nullopt
++                       : std::optional<tab_groups::TabGroupId>(space->group),
++          entry.pinned);
++    }
++    const int copy_index =
++        copy ? tab_strip->GetIndexOfWebContents(copy) : TabStripModel::kNoTab;
++    // From here on this tab is not copied again, whatever happens below.
++    handled_.push_back(entry.tab);
++    if (copy_index == TabStripModel::kNoTab ||
++        StorageOf(copy) != space->storage) {
++      // Not opened here, in the Space's storage, after all: close the copy
++      // wherever it went and keep the old tab.
++      if (copy) {
++        CloseCopyAnywhere(copy);
++      }
++      continue;
++    }
++    const tabs::TabHandle copy_handle =
++        tab_strip->GetTabAtIndex(copy_index)->GetHandle();
++    // A pinned tab put away while its Space is not shown: the copy takes
++    // its place, and is pinned when the Space is shown.
++    for (auto& [space_id, pins] : stashed_pins_) {
++      std::ranges::replace(pins, entry.tab, copy_handle);
++    }
++    if (active && tab_strip->active_index() != copy_index) {
++      tab_strip->ActivateTabAt(copy_index);
++    }
++    // A page with a beforeunload handler may ask first, and stays open when
++    // the person chooses to; it is in handled_, so it is not copied again.
++    const int old_index = tab_strip->GetIndexOfTab(old);
++    if (old_index != TabStripModel::kNoTab) {
++      tab_strip->CloseWebContentsAt(old_index, TabCloseTypes::CLOSE_NONE);
++    }
++  }
++  UpdateKeepAwake();
++  return true;
 +}
 +
 +void SpaceService::ReopenTabsInFirstSpace(const Space& doomed) {
@@ -960,6 +1097,12 @@
 +  }
 +}
 +
++void SpaceService::OnTabGroupSyncReady() {
++  groups_may_change_ = true;
++  // The restored groups are connected now; do what waited for that.
++  ScheduleReconcile();
++}
++
 +void SpaceService::ScheduleReconcile() {
 +  if (!window_ || window_->reconcile_pending) {
 +    return;
@@ -975,6 +1118,9 @@
 +    return;
 +  }
 +  window_->reconcile_pending = false;
++  if (!groups_may_change_) {
++    return;  // OnTabGroupSyncReady() schedules this again.
++  }
 +  TabStripModel* const tab_strip = model();
 +  if (!IsEnabled() || window_->window()->IsDeleteScheduled() ||
 +      tab_strip->empty() || tab_strip->closing_all()) {
@@ -988,9 +1134,16 @@
 +  // closing, so that a quit does not wipe what is stored.
 +  base::ScopedClosureRunner save(
 +      base::BindOnce(&SpaceService::Save, base::Unretained(this)));
-+  if (MoveMisplacedTabs()) {
-+    // The tab strip changed; this runs again for the new state.
-+    FocusActiveSpace();
++  if (ReopenMisplacedTabs()) {
++    // The tab strip changed; this runs again for the new state. Entering
++    // focus mode activates a tab of the group, so a pinned tab that was
++    // active (or the copy that took its place) is activated again.
++    tabs::TabInterface* const now = tab_strip->GetActiveTab();
++    if (now && now->IsPinned()) {
++      KeepFocusFromPinnedTab(now);
++    } else {
++      FocusActiveSpace();
++    }
 +    return;
 +  }
 +  // A pinned tab belongs to the Space that is shown.
@@ -1369,7 +1522,7 @@
 +}  // namespace browserlt
 --- /dev/null
 +++ b/chrome/browser/browserlt/spaces/space_service.h
-@@ -0,0 +1,282 @@
+@@ -0,0 +1,316 @@
 +// This Source Code Form is subject to the terms of the Mozilla Public
 +// License, v. 2.0. If a copy of the MPL was not distributed with this
 +// file, You can obtain one at https://mozilla.org/MPL/2.0/.
@@ -1505,13 +1658,15 @@
 +  void SetSpaceColour(SpaceId id, SkColor colour);
 +
 +  // Removes a Space; its tabs move to the first Space. The first Space
-+  // ("Personal") cannot be deleted.
++  // ("Personal") cannot be deleted. Does nothing before the saved tab group
++  // service has started (groups_may_change_).
 +  void DeleteSpace(SpaceId id);
 +
 +  // Shows Space `id` in `window`, hiding the other Spaces' tabs. The first
 +  // call for a window also puts all its unpinned tabs that are in no group
 +  // into "Personal". Does nothing when Spaces are switched off, `window` is
-+  // not a normal window of this profile, or another window shows Spaces.
++  // not a normal window of this profile, another window shows Spaces, or the
++  // saved tab group service has not started yet (groups_may_change_).
 +  void SwitchTo(BrowserWindowInterface* window, SpaceId id);
 +
 +  // The Space shown in `window`: "Personal" for a window SwitchTo() was never
@@ -1568,11 +1723,19 @@
 +  // that Space instead: a page cannot change storage, and a tab must not
 +  // show one Space's logins in another.
 +  void MoveUngroupedTabsInto(Space& space);
-+  // With Space storage on: a tab that is in the group of a Space whose
-+  // storage is not the one its page lives in (session restore and focus
-+  // mode put tabs into groups on their own) is moved to the Space it
-+  // belongs to. True when a tab was moved.
-+  bool MoveMisplacedTabs();
++  // With Space storage on: a tab in the group of a Space whose storage is
++  // not the one its page lives in, and a pinned tab on screen whose page is
++  // not in the shown Space's storage, is opened again in that Space's
++  // storage (the owner's choice "Heropenen per Space", 2026-12-01): a new tab
++  // at the same place, in the same group, with the same address, pinned when
++  // the old one was (also a pinned tab put away by StashPins()), active when
++  // the old one was; then the old tab is closed. Its back/forward history and
++  // its logins for that page are lost. This happens to the tabs of a Space
++  // made while Space storage was off, and to a tab that session restore or
++  // focus mode put into a group on their own. A page cannot change storage,
++  // and a tab must not show one Space's logins in another. True when the tab
++  // strip was changed.
++  bool ReopenMisplacedTabs();
 +  // Before `doomed` is deleted, with Space storage on: opens the address of
 +  // each of its tabs in a new tab in the first Space's storage and closes
 +  // the tab. The pages are loaded again, without the deleted Space's logins.
@@ -1616,6 +1779,10 @@
 +  // strip order, and the window with those groups shows Spaces again.
 +  void OnSessionRestored(Profile* profile, int tab_count);
 +
++  // The profile's saved tab group service (TabGroupSyncService) has started,
++  // or the profile has none. See groups_may_change_.
++  void OnTabGroupSyncReady();
++
 +  // Called (through Window) for every change of the tab strip. The model
 +  // must not be changed from inside its own notification, so the work is
 +  // done in Reconcile(), posted.
@@ -1624,10 +1791,30 @@
 +  // comment.
 +  void Reconcile();
 +
++  class SyncWatch;
++
 +  const raw_ptr<Profile> profile_;
++  // False until the profile's TabGroupSyncService has started (or when the
++  // profile has none). Session restore asks that service to connect every
++  // restored group to its saved group; before the service has started the
++  // requests wait, and they run when it starts. A restored group that is gone
++  // by then crashes the browser (CHECK(browser) in
++  // tab_group_sync_delegate_desktop.cc, the owner's startup crash of
++  // 2026-12-01), and tabs added to a group are closed again by its connect.
++  // So until then the service changes no tab's group: Reconcile() waits and
++  // runs when the service has started, SwitchTo() and DeleteSpace() do
++  // nothing.
++  bool groups_may_change_ = false;
++  std::unique_ptr<SyncWatch> sync_watch_;
 +  std::vector<Space> spaces_;
 +  // The pinned tabs of the Spaces that are not shown. See StashPins().
 +  std::map<SpaceId, std::vector<tabs::TabHandle>> stashed_pins_;
++  // Tabs ReopenMisplacedTabs() has dealt with: copied and asked to close
++  // (a page with a beforeunload handler may stay open when the person
++  // chooses to), or not openable in their Space's storage (left as they
++  // are). Never copied again, so that it cannot go on for ever. A tab that
++  // is gone is dropped from the list.
++  std::vector<tabs::TabHandle> handled_;
 +  // The tabs UpdateKeepAwake() marked.
 +  std::vector<tabs::TabHandle> kept_awake_;
 +  // Per Space, what Save() last wrote about its tabs, and what Load() read.
@@ -1654,7 +1841,7 @@
 +#endif  // CHROME_BROWSER_BROWSERLT_SPACES_SPACE_SERVICE_H_
 --- /dev/null
 +++ b/chrome/browser/browserlt/spaces/space_service_factory.cc
-@@ -0,0 +1,52 @@
+@@ -0,0 +1,57 @@
 +// This Source Code Form is subject to the terms of the Mozilla Public
 +// License, v. 2.0. If a copy of the MPL was not distributed with this
 +// file, You can obtain one at https://mozilla.org/MPL/2.0/.
@@ -1663,6 +1850,7 @@
 +
 +#include "chrome/browser/browserlt/spaces/space_service.h"
 +#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/tab_group_sync/tab_group_sync_service_factory.h"
 +#include "components/pref_registry/pref_registry_syncable.h"
 +
 +namespace browserlt {
@@ -1684,7 +1872,11 @@
 +          "BrowserLTSpaceService",
 +          ProfileSelections::Builder()
 +              .WithRegular(ProfileSelection::kOriginalOnly)
-+              .Build()) {}
++              .Build()) {
++  // The service waits for the saved tab group service to start before it
++  // changes any tab's group (SpaceService::groups_may_change_).
++  DependsOn(tab_groups::TabGroupSyncServiceFactory::GetInstance());
++}
 +
 +SpaceServiceFactory::~SpaceServiceFactory() = default;
 +
@@ -1954,7 +2146,7 @@
 +}  // namespace browserlt
 --- /dev/null
 +++ b/chrome/browser/browserlt/spaces/spaces_internals_source.cc
-@@ -0,0 +1,300 @@
+@@ -0,0 +1,301 @@
 +// This Source Code Form is subject to the terms of the Mozilla Public
 +// License, v. 2.0. If a copy of the MPL was not distributed with this
 +// file, You can obtain one at https://mozilla.org/MPL/2.0/.
@@ -2085,6 +2277,7 @@
 +        (id == IDC_FOCUS_NEXT_TAB_GROUP || id == IDC_FOCUS_PREV_TAB_GROUP ||
 +         id == IDC_TOGGLE_VERTICAL_TABS_COLLAPSE ||
 +         id == IDC_RESTORE_TAB || id == IDC_DUPLICATE_TAB ||
++         id == IDC_LT_COMMAND_BAR || id == IDC_LT_COMMAND_BAR_EDIT ||
 +         (id >= IDC_LT_SWITCH_SPACE_1 && id <= IDC_LT_SWITCH_SPACE_9));
 +    action.Set("command", valid && chrome::ExecuteCommand(window, id));
 +  } else if (net::GetValueForKeyInQuery(url, "restore", &value)) {
