@@ -11,7 +11,7 @@
 #   2. apply the BrowserLT patch series (each patch checked against the tree)
 #      rename Chromium in the interface strings, and copy in our icons
 #   3. compile with a fixed job count and a memory guard
-#   4. sign locally (plain ad-hoc) and copy the app to build/
+#   4. sign locally and copy the app to build/
 #
 # It never calls the submodule's build.sh, because that deletes out/ on every
 # run. Preparing the source tree for the first time is still done with:
@@ -21,6 +21,9 @@
 #
 # Environment:
 #   JOBS  parallel compile jobs (default 12; 20 exhausted 48 GB on the dev Mac)
+#   SIGN_IDENTITY  name of the code-signing certificate to sign with (default
+#         "LT Browser Dev"). When the keychain has no such certificate the app
+#         is signed ad-hoc, as before.
 #   SDK   macOS SDK for the Rust bindgen step (default: Command Line Tools
 #         26.5 SDK). It must be the SDK the tree was prepared with: GN uses
 #         the out/Default/sdk symlink created at preparation time.
@@ -147,7 +150,19 @@ product="$(sed -n 's/^PRODUCT_FULLNAME=//p' "$SRC/chrome/app/theme/chromium/BRAN
 app="$OUT/$product.app"
 [[ -d "$app" ]] || die "built app not found at $app"
 xattr -cs "$app"
-codesign --force --deep --sign - "$app" >/dev/null 2>&1 || die "codesign failed"
+# An ad-hoc signature identifies the app by its exact bytes, so to macOS every
+# build is another app: the keychain asks again for "BrowserLT Safe Storage"
+# after each one. Signed with one certificate the app stays the same app. A
+# self-signed one is enough (Keychain Access > Certificate Assistant > Create
+# a Certificate: name "LT Browser Dev", Self-Signed Root, Code Signing).
+SIGN_IDENTITY="${SIGN_IDENTITY:-LT Browser Dev}"
+if security find-identity -p codesigning 2>/dev/null | grep -qF "\"$SIGN_IDENTITY\""; then
+  echo "==> signing with certificate: $SIGN_IDENTITY"
+  codesign --force --deep --sign "$SIGN_IDENTITY" "$app" >/dev/null 2>&1 || die "codesign with \"$SIGN_IDENTITY\" failed"
+else
+  echo "==> signing ad-hoc (no certificate named \"$SIGN_IDENTITY\" in the keychain)"
+  codesign --force --deep --sign - "$app" >/dev/null 2>&1 || die "codesign failed"
+fi
 codesign --verify --deep --strict "$app" || die "signature does not verify"
 
 # Two copies: build/<Product>.app for the person using it, and
