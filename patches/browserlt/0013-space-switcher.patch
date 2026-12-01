@@ -81,18 +81,22 @@
 #    which on macOS means only with full keyboard access on);
 #  - many Spaces (more rows than fit), right-to-left layout;
 #  - the phone-home, adblock and memory tests were not run again for this.
+# Command bar (plan 1c, patch 0015): generated_resources.grd also includes command_bar_strings.grdp, next to lt_strings.grdp, so that line is in this patch.
 --- a/chrome/app/generated_resources.grd
 +++ b/chrome/app/generated_resources.grd
-@@ -362,6 +362,9 @@
+@@ -361,6 +361,12 @@
+ 
        <!-- Skills specific strings -->
        <part file="skills_strings.grdp" />
- 
++
 +      <!-- BrowserLT: strings of LT's own interface -->
 +      <part file="lt_strings.grdp" />
 +
++      <!-- BrowserLT: strings of the command bar -->
++      <part file="command_bar_strings.grdp" />
+ 
        <!-- Strings that are only used when VR devices are supported -->
        <if expr="enable_vr">
-         <part file="vr_strings.grdp" />
 --- a/chrome/app/generated_resources.grd.gritdeps
 +++ b/chrome/app/generated_resources.grd.gritdeps
 @@ -10,6 +10,7 @@

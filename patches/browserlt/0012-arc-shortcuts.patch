@@ -24,9 +24,22 @@
 # comes into focus. They also stop at tab groups the user made.
 # A command only runs through Chromium's actions (kUseActionsForBrowserCommands
 # is on), so each new command needs an id, an action id and an action item.
-# Not added, because the feature does not exist here: command bar, Little
-# Arc, Library, Easel, notes, clear unpinned tabs (Cmd+Shift+K, plan 1b
-# Task 5), close split view, recent tabs on Ctrl+Tab.
+# Cmd+T and Cmd+L open the command bar (plan 1c, patch 0015), as in Arc:
+# Cmd+T for a new tab, Cmd+L for the current tab. They are two new commands,
+# IDC_LT_COMMAND_BAR (34119) and IDC_LT_COMMAND_BAR_EDIT (34120). File > New
+# Tab and File > Open Location keep IDC_NEW_TAB and IDC_FOCUS_LOCATION and
+# lose their keys. The hunks of this patch that carry the command bar's ids
+# are two: the two #defines in chrome/app/chrome_command_ids.h, next to the
+# Space commands, and the two E() lines kActionBrowserLtCommandBar and
+# kActionBrowserLtCommandBarEdit in chrome/browser/ui/actions/
+# chrome_action_id.h. Everything else of the command bar, including the keys
+# in accelerators_cocoa.mm and global_keyboard_shortcuts_mac.mm and the
+# action items in browser_actions.cc, is in patch 0015, which has the keys'
+# details and the switch (--disable-features=LtCommandBar brings back the
+# old Cmd+T and Cmd+L).
+# Not added, because the feature does not exist here: Little Arc, Library,
+# Easel, notes, clear unpinned tabs (Cmd+Shift+K, plan 1b Task 5), close
+# split view, recent tabs on Ctrl+Tab.
 # Verified: tests/spaces/spaces_macos.py runs the commands for Ctrl+1,
 # Ctrl+2 and Cmd+Opt+Right through the debug page (?command=<id>) and sees
 # the Space change.
@@ -36,7 +49,7 @@
 # Cmd+Opt+Down/Up; whether another key still reaches it was not checked.
 --- a/chrome/app/chrome_command_ids.h
 +++ b/chrome/app/chrome_command_ids.h
-@@ -131,6 +131,16 @@
+@@ -131,6 +131,20 @@
  #define IDC_GROUP_UNGROUPED_TABS      34105
  #define IDC_ADD_NEW_TAB_RECENT_GROUP  34107
  #define IDC_UNFOCUS_TAB_GROUP         34108
@@ -50,6 +63,10 @@
 +#define IDC_LT_SWITCH_SPACE_7         34116
 +#define IDC_LT_SWITCH_SPACE_8         34117
 +#define IDC_LT_SWITCH_SPACE_9         34118
++// BrowserLT: the command bar (Cmd+T opens it for a new tab, Cmd+L for the
++// current tab).
++#define IDC_LT_COMMAND_BAR            34119
++#define IDC_LT_COMMAND_BAR_EDIT       34120
  
  // Page-related commands
  #define IDC_BOOKMARK_THIS_TAB           35000
@@ -109,7 +126,7 @@
        ":browser_commands",
 --- a/chrome/browser/ui/actions/chrome_action_id.h
 +++ b/chrome/browser/ui/actions/chrome_action_id.h
-@@ -102,6 +102,15 @@
+@@ -102,6 +102,17 @@
    E(kActionCloseTabGroup, IDC_CLOSE_TAB_GROUP) \
    E(kActionGroupUngroupedTabs, IDC_GROUP_UNGROUPED_TABS) \
    E(kActionAddNewTabRecentGroup, IDC_ADD_NEW_TAB_RECENT_GROUP) \
@@ -122,6 +139,8 @@
 +  E(kActionBrowserLtSwitchSpace7, IDC_LT_SWITCH_SPACE_7) \
 +  E(kActionBrowserLtSwitchSpace8, IDC_LT_SWITCH_SPACE_8) \
 +  E(kActionBrowserLtSwitchSpace9, IDC_LT_SWITCH_SPACE_9) \
++  E(kActionBrowserLtCommandBar, IDC_LT_COMMAND_BAR) \
++  E(kActionBrowserLtCommandBarEdit, IDC_LT_COMMAND_BAR_EDIT) \
    E(kActionFakePageActionForDebug, IDC_FAKE_PAGE_ACTION_FOR_DEBUG) \
    /* Page-manipulation commands that target a specified tab, which may not */ \
    /* be the active one. */ \

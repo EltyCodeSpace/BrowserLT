@@ -543,7 +543,9 @@ def run_spaces(c, s, app, profile, site):
     c.check("Ctrl+2 shows the second Space, Work",
             st["window"]["active_space"] == work
             and st["window"]["focused_group"] == space(st, "Work")["group"], st["window"])
-    st = s.state(hd, "?command=34119")
+    # IDC_NEW_WINDOW. (34119 was used here until the command bar's
+    # IDC_LT_COMMAND_BAR took that id and joined the list, plan 1c.)
+    st = s.state(hd, "?command=34000")
     c.check("a command that is not one of these is refused",
             st.get("action", {}).get("command") is False, st.get("action"))
     s.state(hd, "?command=34102")             # IDC_FOCUS_NEXT_TAB_GROUP

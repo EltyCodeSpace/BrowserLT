@@ -1,0 +1,3182 @@
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+#
+# The command bar (plan 1c), as in Arc: Cmd+T and Cmd+L open a small search
+# pop-up over the page, in which you type an address, a search, the name of
+# an open tab or an action. Cmd+T opens it empty, and what you choose opens
+# in a new tab in the active Space; Esc, or a click outside it, closes it and
+# leaves no empty tab. Cmd+L opens it with the current tab's address filled
+# in and selected, and Enter loads the result in the current tab. On by
+# default; --disable-features=LtCommandBar brings back Chromium's Cmd+T (new
+# tab) and Cmd+L (address bar), and with it off nothing else in this patch
+# changes what the browser does.
+#
+# The owner's decisions:
+#  - 2026-12-01, "A, Arc-stijl": copy Arc's command bar, do not improve
+#    Chromium's address bar. The address bar in the toolbar stays as it is.
+#  - 2026-12-01, "Ja, optie 1": the bar is our own native Views window that
+#    drives Chromium's AutocompleteController (not the experimental WebUI
+#    omnibox popup, not the real location bar classes). No renderer process,
+#    so no extra RAM, and we choose exactly which providers exist.
+#
+# What it shows. Empty bar: the open tabs of the current Space (most
+# recently active first), then recent history, 8 rows at most. Typed text:
+# open tabs ("Switch to tab", also in other Spaces: the bar switches to that
+# Space first), bookmarks, history, recently closed tabs, actions (New Space,
+# Switch to Space <name>, Copy URL, Pin or Unpin tab, Show or hide sidebar,
+# Clear history, which only opens the page for clearing browsing data), and
+# last one row that searches with the default search engine. The window is at
+# most 600 px wide, centred on the page area (not on the whole window), at
+# most 8 rows, and follows a window resize. Up, Down, Tab and Shift+Tab move
+# the selection, Enter chooses, Esc closes. It also closes on a click outside
+# it, when it loses activation, and when its window or tab goes away: a tab
+# that is gone from a row (or from Cmd+L) opens its address in a new tab
+# instead, and a javascript: address is never loaded from the bar. Row icons
+# come from the tab itself or the local favicon database, never the network.
+# Incognito (a window without Spaces) works too, with no Space rows or
+# actions and only that window's own tabs in the empty bar. Typed rows in
+# incognito include the regular profile's history and bookmarks, as
+# Chromium's incognito address bar does; the empty bar and the recently
+# closed rows do not.
+#
+# Providers. Our AutocompleteController gets exactly
+# kBookmark | kBuiltin | kHistoryQuick | kHistoryUrl | kShortcuts. Never
+# created, checked at compile time by a static_assert in command_bar_model.h
+# and at run time by tests/command_bar/no_network_macos.py:
+# kSearch, kKeyword, kZeroSuggest, kZeroSuggestLocalHistory, kDocument,
+# kClipboard, kOnDeviceHead, kVoiceSuggest, kHistoryEmbeddings,
+# kHistoryClusterProvider, kHistoryFuzzy, kFeaturedSearch,
+# kEnterpriseSearchAggregator, kContextualSearch, kCrossDeviceTab,
+# kUnscopedExtension, kMostVisitedSites, kQueryTile, kOpenTab, kTabGroup,
+# kRecentlyClosedTabs, kCalculator and kVerbatimMatch. Open tab, recently
+# closed, action and search rows are our own code and read only local data
+# (SpaceService, TabRestoreService, HistoryService, TemplateURLService).
+# Typed text reaches the search engine only when Enter is pressed on a search
+# row. "No Search", ungoogled-chromium's default engine (http://{searchTerms}),
+# counts as no default search engine: there is no search row, and the
+# "go to http://<words>/" row Chromium would offer for plain words is dropped
+# too, so Enter on words never causes a DNS lookup. Side effect: a bare
+# intranet name such as "nas" or "router", or an unknown top-level domain, is
+# no longer offered as an address. "localhost", "http://nas" and "nas:8080"
+# still are.
+#
+# New commands and keys. IDC_LT_COMMAND_BAR (34119, Cmd+T) and
+# IDC_LT_COMMAND_BAR_EDIT (34120, Cmd+L). File > New Tab and File > Open
+# Location keep IDC_NEW_TAB and IDC_FOCUS_LOCATION and lose their keys
+# (accelerators_cocoa.mm). In a browser window the keys come from
+# global_keyboard_shortcuts_mac.mm (decided by reading CommandForKeyEvent,
+# not by pressing a key). With no browser window in front (the app running
+# with all windows closed or minimized) a browser window does not see the
+# key, so main_menu_builder.mm adds two hidden File menu items that carry
+# Cmd+T and Cmd+L to the AppController (allowsKeyEquivalentWhenHidden; action
+# commandFromDock:, not commandDispatch:, so CommandForKeyEvent does not
+# return them and a browser window keeps using the shortcut table).
+# app_controller_mac.mm enables them and handles them like Chromium's
+# IDC_NEW_TAB and IDC_FOCUS_LOCATION there: a minimized or hidden window of
+# the profile is brought forward and gets the bar; with no window at all,
+# Cmd+T opens a new window (with its new tab page, no bar) and Cmd+L opens a
+# new window with the address bar focused, as in Chromium. A bar in a brand
+# new window was left out on purpose: the window's own activation would
+# close it. Cmd+T stays a reserved key (pages cannot take it),
+# as IDC_NEW_TAB was: IDC_LT_COMMAND_BAR is in the reserved list in
+# browser_command_controller.cc. Only the keyboard opens the bar: the
+# new-tab button, the File menu entries and links from other apps still
+# create tabs as before.
+#
+# Switches. --disable-features=LtCommandBar (kLtCommandBar, on by default).
+# --lt-test-actions: for tests only. With it, chrome://lt-command-bar-
+# internals/ reports the bar's state (mode, text, rows, selection, bounds)
+# and runs ?open=new|edit, ?type=<text> and ?key=down|up|tab|enter|esc.
+# Without it the page reports {"enabled": ..., "test_actions": false} and
+# runs nothing. The page is registered for every profile with a window,
+# incognito included.
+#
+# New files: chrome/browser/browserlt/command_bar/ (command_bar_rows, the
+# pure merge, match and dedupe rules with their unit tests; command_bar_
+# features; command_bar_sources, which reads tabs, recently closed tabs,
+# history, the search URL and the actions; command_bar_model, which owns the
+# controller and the selection; command_bar_view; command_bar_internals_
+# source; BUILD.gn) and chrome/app/command_bar_strings.grdp (English only,
+# listed in generated_resources.grd.gritdeps; adding strings rebuilds about
+# 3,300 files). Upstream files here: generated_resources.grd.gritdeps,
+# global_keyboard_shortcuts_mac.mm, ui/BUILD.gn, browser_actions.cc (the two
+# action items), browser_command_controller.cc (the debug page, the reserved
+# key, the command handler and enabling the commands),
+# accelerators_cocoa.mm, main_menu_builder.mm (the two hidden items) and
+# app_controller_mac.mm (Cmd+T and Cmd+L with no browser window).
+#
+# Hunks that live in other patches, because they touch or sit next to those
+# patches' lines (the build checks each patch alone with patch -F0 -R): the
+# command ids and action ids (0012), the generated_resources.grd line
+# (0013), the test host's dependency on command_bar:rows_unittests (0009)
+# and the debug page's ?command= allowed list in lt-spaces-internals (0010).
+#
+# Verified, on the final build (build/LT Browser-test.app, 2026-12-01), with
+# a temporary profile and the mock keychain each time:
+#  - reading_mode_metrics_unittests --gtest_filter=CommandBarRowsTest.*:
+#    SidebarStyleTest.*: CommandBarRowsTest 18/18 (the rows' merge, order,
+#    dedupe, cap of 8, no search row without an engine, closed-tab rule),
+#    SidebarStyleTest 4/4.
+#  - tests/command_bar/command_bar_macos.py: PASS (90 checks). Five runs: the
+#    page without the switch; the bar's rows, keys, text and bounds (at most
+#    600 px, centred on the page area, and again after a window resize); two
+#    Spaces (the empty bar lists only the current Space's tabs; Esc leaves no
+#    tab; whitespace is empty; a tab of another Space is found and Enter
+#    shows its Space without a new tab; Cmd+L loads in the same tab; a
+#    closed tab row and a closed window do not crash; javascript: is never
+#    loaded; "new space" creates a Space; a new tab lands in the active
+#    Space and its storage); incognito (no Space rows, no history, no closed
+#    tabs); --disable-features=LtCommandBar (IDC_NEW_TAB and
+#    IDC_FOCUS_LOCATION behave as in Chromium, no bar).
+#  - tests/command_bar/no_network_macos.py, typing a set of words without
+#    Enter: main run PASS (0 requests, 0 DNS lookups, 0 connections, 0
+#    sockets, in the typing window and in the whole run, from the net log and
+#    from lsof every 2 s); --control, which presses Enter on example.com,
+#    FAILs as intended (2 requests, 11 DNS lookups, 28 connections, 3
+#    sockets), so the test can see traffic; --memory: browser process RSS
+#    231,088 KB after one open and close, 232,336 KB after 20 more with
+#    typing, +1,248 KB (limit +5,120 KB).
+#  - tests/spaces/spaces_macos.py: PASS (116 checks), and storage_macos.py:
+#    PASS (43 checks). No new crash report in ~/Library/Logs/DiagnosticReports
+#    from these runs.
+#  - All 14 patches in patches/series pass patch -p1 -F0 -R --dry-run.
+#
+# Not verified (no screen access; the owner looks at these in their own
+# copy):
+#  - How the bar looks: layout, colours, selection, light and dark, with and
+#    without glass.
+#  - Real key presses and clicks. The tests drive the bar through the debug
+#    page, which calls the same functions the keys and clicks reach; what
+#    the macOS key tables do with Cmd+T and Cmd+L was read, not pressed.
+#  - Cmd+T and Cmd+L with no browser window in front (the hidden File menu
+#    items and the AppController): built, never pressed. Neither can be
+#    reached without a key press or a menu click.
+#  - Focus and activation: that the text field has the cursor straight away,
+#    that a click outside closes the bar, and that Cmd+T or Cmd+L pressed
+#    while the bar's own window has focus does the right thing. A bar opened
+#    while the app is in the background never gets activation and cannot be
+#    closed with Esc (only tests open one that way).
+#  - Re-centring after resizing the window by hand (tested through
+#    chromedriver only; a sidebar collapse is not followed at all).
+#  - Screen readers (VoiceOver): the bar sets an accessible name and an
+#    active descendant, but nobody listened to it.
+#  - A real search engine's search row end to end: the test default is "No
+#    Search", and a policy would be needed to set another one without
+#    touching the owner's own copy. The row's place (last) is covered by the
+#    rows' unit tests only.
+#  - Bare intranet names such as "nas" are no longer offered as an address
+#    (see above); this is a choice, not something a test can confirm is
+#    wanted.
+--- a/chrome/app/generated_resources.grd.gritdeps
++++ b/chrome/app/generated_resources.grd.gritdeps
+@@ -7,6 +7,7 @@
+ chrome/app/certificate_manager.grdp
+ chrome/app/chromeos_shared_strings.grdp
+ chrome/app/chromeos_strings.grdp
++chrome/app/command_bar_strings.grdp
+ chrome/app/extensions_strings.grdp
+ chrome/app/glic_strings.grdp
+ chrome/app/gmc_strings.grdp
+--- a/chrome/browser/app_controller_mac.mm
++++ b/chrome/browser/app_controller_mac.mm
+@@ -1617,6 +1617,8 @@
+         case IDC_OPEN_FILE:
+         case IDC_NEW_TAB:
+         case IDC_FOCUS_LOCATION:
++        case IDC_LT_COMMAND_BAR:
++        case IDC_LT_COMMAND_BAR_EDIT:
+         case IDC_FOCUS_SEARCH:
+         case IDC_SHOW_HISTORY:
+         case IDC_SHOW_BOOKMARK_MANAGER:
+@@ -1758,6 +1760,19 @@
+       chrome::ExecuteCommand(ActivateOrCreateBrowser(profile),
+                              IDC_FOCUS_LOCATION);
+       break;
++    // BrowserLT: Cmd+T and Cmd+L (hidden File menu items) with no browser
++    // window in front. A window that exists gets the command bar; without one
++    // the keys do what IDC_NEW_TAB and IDC_FOCUS_LOCATION do here.
++    case IDC_LT_COMMAND_BAR:
++    case IDC_LT_COMMAND_BAR_EDIT:
++      if (BrowserWindowInterface* browser = ActivateBrowser(profile)) {
++        chrome::ExecuteCommand(browser, static_cast<int>(tag));
++      } else if (tag == IDC_LT_COMMAND_BAR) {
++        CreateBrowser(profile->GetOriginalProfile());
++      } else {
++        chrome::ExecuteCommand(CreateBrowser(profile), IDC_FOCUS_LOCATION);
++      }
++      break;
+     case IDC_FOCUS_SEARCH:
+       chrome::ExecuteCommand(ActivateOrCreateBrowser(profile),
+                              IDC_FOCUS_SEARCH);
+@@ -1940,6 +1955,8 @@
+   _menuState->UpdateCommandEnabled(IDC_CLEAR_BROWSING_DATA, true);
+   _menuState->UpdateCommandEnabled(IDC_RESTORE_TAB, false);
+   _menuState->UpdateCommandEnabled(IDC_FOCUS_LOCATION, true);
++  _menuState->UpdateCommandEnabled(IDC_LT_COMMAND_BAR, true);
++  _menuState->UpdateCommandEnabled(IDC_LT_COMMAND_BAR_EDIT, true);
+   _menuState->UpdateCommandEnabled(IDC_FOCUS_SEARCH, true);
+   _menuState->UpdateCommandEnabled(IDC_SHOW_BOOKMARK_MANAGER, true);
+   _menuState->UpdateCommandEnabled(IDC_SHOW_HISTORY, true);
+--- a/chrome/browser/global_keyboard_shortcuts_mac.mm
++++ b/chrome/browser/global_keyboard_shortcuts_mac.mm
+@@ -181,6 +181,14 @@
+         {true, false, true, false, kVK_ANSI_X, IDC_FOCUS_NEXT_TAB_GROUP});
+     keys.push_back(
+         {true, false, true, false, kVK_ANSI_Z, IDC_FOCUS_PREV_TAB_GROUP});
++
++    // BrowserLT: the command bar, Cmd+T (new tab) and Cmd+L (current tab).
++    // Browser windows find the keys here: the File menu items that carry them
++    // are hidden, for the AppController only (main_menu_builder.mm), and are
++    // not commandDispatch: items, so the menu lookup above skips them.
++    keys.push_back({true, false, false, false, kVK_ANSI_T, IDC_LT_COMMAND_BAR});
++    keys.push_back(
++        {true, false, false, false, kVK_ANSI_L, IDC_LT_COMMAND_BAR_EDIT});
+ 
+     if (base::FeatureList::IsEnabled(features::kUIDebugTools)) {
+       keys.push_back(
+--- a/chrome/browser/ui/BUILD.gn
++++ b/chrome/browser/ui/BUILD.gn
+@@ -308,6 +308,7 @@
+       "//build:branding_buildflags",
+       "//chrome/app:command_ids",
+       "//chrome/app/vector_icons",
++      "//chrome/browser/browserlt/command_bar",
+       "//chrome/browser/browsing_data",
+       "//chrome/browser/contextual_cueing",
+       "//chrome/browser/contextual_tasks:ui",
+@@ -698,6 +699,7 @@
+       "//chrome/browser:browser_process",
+       "//chrome/browser/actor/ui:actor_overlay",
+       "//chrome/browser/actor/ui:actor_overlay_web_view",
++      "//chrome/browser/browserlt/command_bar",
+       "//chrome/browser/apps/app_service",
+       "//chrome/browser/bookmarks",
+       "//chrome/browser/browsing_data",
+--- a/chrome/browser/ui/browser_actions.cc
++++ b/chrome/browser/ui/browser_actions.cc
+@@ -22,6 +22,7 @@
+ #include "build/branding_buildflags.h"
+ #include "chrome/app/chrome_command_ids.h"
+ #include "chrome/app/vector_icons/vector_icons.h"
++#include "chrome/browser/browserlt/command_bar/command_bar_view.h"
+ #include "chrome/browser/browsing_data/browsing_data_important_sites_util.h"
+ #include "chrome/browser/contextual_cueing/contextual_cueing_controller.h"
+ #include "chrome/browser/contextual_cueing/features.h"
+@@ -1280,6 +1281,26 @@
+               ui::kColorIcon))
+           .Build());
+ 
++  // BrowserLT: Cmd+T and Cmd+L open the command bar, for a new tab and for
++  // the current tab. With the bar switched off (kLtCommandBar) they run
++  // IDC_NEW_TAB and IDC_FOCUS_LOCATION, as in Chromium.
++  for (const auto& [action_id, command_id] :
++       {std::pair(kActionBrowserLtCommandBar, IDC_LT_COMMAND_BAR),
++        std::pair(kActionBrowserLtCommandBarEdit, IDC_LT_COMMAND_BAR_EDIT)}) {
++    root_action_item_->AddChild(
++        actions::ActionItem::Builder(
++            base::BindRepeating(
++                [](BrowserWindowInterface* bwi, int command_id,
++                   actions::ActionItem* item,
++                   actions::ActionInvocationContext context) {
++                  browserlt::command_bar::RunCommandBarCommand(bwi,
++                                                               command_id);
++                },
++                bwi, command_id))
++            .SetActionId(action_id)
++            .Build());
++  }
++
+   root_action_item_->AddChild(
+       actions::ActionItem::Builder(
+           base::BindRepeating(
+--- a/chrome/browser/ui/browser_command_controller.cc
++++ b/chrome/browser/ui/browser_command_controller.cc
+@@ -28,6 +28,8 @@
+ #include "chrome/browser/actor/ui/actor_overlay_web_view.h"
+ #include "chrome/browser/bookmarks/bookmark_model_factory.h"
+ #include "chrome/browser/browser_process.h"
++#include "chrome/browser/browserlt/command_bar/command_bar_internals_source.h"
++#include "chrome/browser/browserlt/command_bar/command_bar_view.h"
+ #include "chrome/browser/browsing_data/browsing_data_important_sites_util.h"
+ #include "chrome/browser/defaults.h"
+ #include "chrome/browser/devtools/devtools_window.h"
+@@ -348,6 +350,9 @@
+       command_updater_(CreateCommandUpdater()),
+       scoped_unowned_user_data_(bwi->GetUnownedUserDataHost(), *this) {
+   browser_->tab_strip_model()->AddObserver(this);
++  // BrowserLT: the command bar's debug page, for every profile with a
++  // window (incognito too). Once per profile.
++  browserlt::command_bar::RegisterInternalsSource(profile());
+   PrefService* local_state = g_browser_process->local_state();
+   if (local_state) {
+     local_pref_registrar_.Init(local_state);
+@@ -543,6 +548,7 @@
+   return command_id == IDC_CLOSE_TAB || command_id == IDC_CLOSE_WINDOW ||
+          command_id == IDC_NEW_INCOGNITO_WINDOW ||
+          command_id == IDC_NEW_ISOLATED_WINDOW || command_id == IDC_NEW_TAB ||
++         command_id == IDC_LT_COMMAND_BAR ||
+          command_id == IDC_NEW_WINDOW || command_id == IDC_RESTORE_TAB ||
+          command_id == IDC_SELECT_NEXT_TAB ||
+          command_id == IDC_SELECT_PREVIOUS_TAB ||
+@@ -767,6 +773,12 @@
+       NewTab(browser_, NewTabTypes::kNewTabCommand);
+       break;
+     }
++    // BrowserLT: the command bar (Cmd+T, Cmd+L). Only reached when commands
++    // do not run through actions; see browser_actions.cc.
++    case IDC_LT_COMMAND_BAR:
++    case IDC_LT_COMMAND_BAR_EDIT:
++      browserlt::command_bar::RunCommandBarCommand(browser_, id);
++      break;
+     case IDC_NEW_TAB_TO_RIGHT: {
+       NewTabToRight(browser_);
+       break;
+@@ -1821,6 +1833,8 @@
+   // Window management commands
+   command_updater_->UpdateCommandEnabled(IDC_CLOSE_WINDOW, true);
+   command_updater_->UpdateCommandEnabled(IDC_NEW_TAB, true);
++  command_updater_->UpdateCommandEnabled(IDC_LT_COMMAND_BAR, true);
++  command_updater_->UpdateCommandEnabled(IDC_LT_COMMAND_BAR_EDIT, true);
+   command_updater_->UpdateCommandEnabled(IDC_CLOSE_TAB, true);
+   command_updater_->UpdateCommandEnabled(
+       IDC_DUPLICATE_TAB,
+--- a/chrome/browser/ui/cocoa/accelerators_cocoa.mm
++++ b/chrome/browser/ui/cocoa/accelerators_cocoa.mm
+@@ -41,7 +41,9 @@
+     {IDC_FIND, ui::EF_COMMAND_DOWN, ui::VKEY_F},
+     {IDC_NEW_INCOGNITO_WINDOW, ui::EF_COMMAND_DOWN | ui::EF_SHIFT_DOWN,
+      ui::VKEY_N},
+-    {IDC_NEW_TAB, ui::EF_COMMAND_DOWN, ui::VKEY_T},
++    // BrowserLT: Cmd+T opens the command bar. File > New Tab keeps its
++    // command, without a key.
++    {IDC_LT_COMMAND_BAR, ui::EF_COMMAND_DOWN, ui::VKEY_T},
+     {IDC_NEW_WINDOW, ui::EF_COMMAND_DOWN, ui::VKEY_N},
+     {IDC_PASTE, ui::EF_COMMAND_DOWN, ui::VKEY_V},
+     {IDC_PRINT, ui::EF_COMMAND_DOWN, ui::VKEY_P},
+@@ -70,7 +72,9 @@
+     {IDC_HIDE_APP, ui::EF_COMMAND_DOWN, ui::VKEY_H},
+     {IDC_EXIT, ui::EF_COMMAND_DOWN, ui::VKEY_Q},
+     {IDC_OPEN_FILE, ui::EF_COMMAND_DOWN, ui::VKEY_O},
+-    {IDC_FOCUS_LOCATION, ui::EF_COMMAND_DOWN, ui::VKEY_L},
++    // BrowserLT: Cmd+L opens the command bar for the current tab. File >
++    // Open Location keeps its command, without a key.
++    {IDC_LT_COMMAND_BAR_EDIT, ui::EF_COMMAND_DOWN, ui::VKEY_L},
+ 
+     // The key combinations for IDC_CLOSE_WINDOW and IDC_CLOSE_TAB are context
+     // dependent. A static mapping doesn't make sense. :(
+--- a/chrome/browser/ui/cocoa/main_menu_builder.mm
++++ b/chrome/browser/ui/cocoa/main_menu_builder.mm
+@@ -123,6 +123,22 @@
+               Item(IDS_NEW_TAB_MAC)
+                   .command_id(IDC_NEW_TAB)
+                   .remove_if(is_pwa),
++              // BrowserLT: hidden items that carry Cmd+T and Cmd+L (command
++              // bar) to the AppController when no browser window takes the
++              // key. Not commandDispatch:, so CommandForKeyEvent skips them
++              // and a browser window still uses the shortcut table.
++              Item(IDS_NEW_TAB_MAC)
++                  .tag(IDC_LT_COMMAND_BAR)
++                  .target(app_delegate)
++                  .action(@selector(commandFromDock:))
++                  .set_hidden(true)
++                  .remove_if(is_pwa),
++              Item(IDS_OPEN_LOCATION_MAC)
++                  .tag(IDC_LT_COMMAND_BAR_EDIT)
++                  .target(app_delegate)
++                  .action(@selector(commandFromDock:))
++                  .set_hidden(true)
++                  .remove_if(is_pwa),
+               Item(IDS_NEW_WINDOW_MAC)
+                   .command_id(IDC_NEW_WINDOW),
+               Item(IDS_NEW_INCOGNITO_WINDOW_MAC)
+@@ -169,6 +185,11 @@
+           .Build();
+   // clang-format on
+ 
++  // BrowserLT: hidden items ignore their keys unless told otherwise.
++  for (int tag : {IDC_LT_COMMAND_BAR, IDC_LT_COMMAND_BAR_EDIT}) {
++    [item.submenu itemWithTag:tag].allowsKeyEquivalentWhenHidden = YES;
++  }
++
+   return item;
+ }
+ 
+--- /dev/null
++++ b/chrome/app/command_bar_strings.grdp
+@@ -0,0 +1,53 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- This Source Code Form is subject to the terms of the Mozilla Public
++     License, v. 2.0. If a copy of the MPL was not distributed with this
++     file, You can obtain one at https://mozilla.org/MPL/2.0/. -->
++<!-- Strings of LT's command bar (included from generated_resources.grd).
++     English only: none of these are translated yet. -->
++<grit-part>
++  <message name="IDS_LT_COMMAND_BAR_PLACEHOLDER" desc="Grey hint text shown in the command bar's text field while it is empty.">
++    Search or enter address
++  </message>
++  <message name="IDS_LT_COMMAND_BAR_SWITCH_TO_TAB" desc="Label on the right of a command bar row that stands for a tab that is already open. Choosing the row switches to that tab.">
++    Switch to tab
++  </message>
++  <message name="IDS_LT_COMMAND_BAR_BOOKMARK" desc="Label on the right of a command bar row that stands for a bookmark.">
++    Bookmark
++  </message>
++  <message name="IDS_LT_COMMAND_BAR_HISTORY" desc="Label on the right of a command bar row that stands for a page from the browsing history.">
++    History
++  </message>
++  <message name="IDS_LT_COMMAND_BAR_RECENTLY_CLOSED" desc="Label on the right of a command bar row that stands for a tab the user closed a short while ago. Choosing the row opens the page again.">
++    Recently closed
++  </message>
++  <message name="IDS_LT_COMMAND_BAR_ACTION" desc="Label on the right of a command bar row that stands for a browser action (such as pinning a tab) instead of a page.">
++    Action
++  </message>
++  <message name="IDS_LT_COMMAND_BAR_SEARCH" desc="Text of the command bar row that searches the web for what the user typed. Choosing the row runs the search with the default search engine.">
++    Search "<ph name="QUERY">$1<ex>weather</ex></ph>"
++  </message>
++  <message name="IDS_LT_COMMAND_BAR_NEW_SPACE" desc="Text of the command bar action that creates a new Space. A Space is a named, coloured set of tabs.">
++    New Space
++  </message>
++  <message name="IDS_LT_COMMAND_BAR_SWITCH_SPACE" desc="Text of the command bar action that switches to another Space. A Space is a named, coloured set of tabs.">
++    Switch to Space <ph name="SPACE_NAME">$1<ex>Work</ex></ph>
++  </message>
++  <message name="IDS_LT_COMMAND_BAR_COPY_URL" desc="Text of the command bar action that copies the address of the current tab to the clipboard.">
++    Copy URL
++  </message>
++  <message name="IDS_LT_COMMAND_BAR_PIN_TAB" desc="Text of the command bar action that pins the current tab.">
++    Pin tab
++  </message>
++  <message name="IDS_LT_COMMAND_BAR_UNPIN_TAB" desc="Text of the command bar action that unpins the current tab.">
++    Unpin tab
++  </message>
++  <message name="IDS_LT_COMMAND_BAR_TOGGLE_SIDEBAR" desc="Text of the command bar action that shows the sidebar when it is hidden and hides it when it is shown.">
++    Show or hide sidebar
++  </message>
++  <message name="IDS_LT_COMMAND_BAR_CLEAR_HISTORY" desc="Text of the command bar action that opens the dialog for clearing the browsing history.">
++    Clear history
++  </message>
++  <message name="IDS_LT_COMMAND_BAR_ACCESSIBLE_NAME" is_accessibility_with_no_ui="true" desc="Accessibility name of the command bar, the pop-up with a text field and a list of results that opens on top of the page.">
++    Command bar
++  </message>
++</grit-part>
+--- /dev/null
++++ b/chrome/browser/browserlt/command_bar/BUILD.gn
+@@ -0,0 +1,103 @@
++# This Source Code Form is subject to the terms of the Mozilla Public
++# License, v. 2.0. If a copy of the MPL was not distributed with this
++# file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++# The command bar's row rules: which rows the bar shows and in what order.
++# Pure on purpose (base, url and ICU for word splitting and case folding, all
++# of which //url already links), so it builds into a small test binary.
++source_set("rows") {
++  sources = [
++    "command_bar_rows.cc",
++    "command_bar_rows.h",
++  ]
++  public_deps = [
++    "//base",
++    "//url",
++  ]
++  deps = [
++    "//base:i18n",
++    "//third_party/icu",
++  ]
++}
++
++# The command bar itself: the pop-up Cmd+T and Cmd+L open, and what feeds it.
++# Grows as the sources, model, view and internals page land. Not part of
++# :rows, so the row rules stay buildable on their own. Used by
++# //chrome/browser/ui:browser_actions_impl and :browser_command_controller_impl,
++# which run the commands.
++source_set("command_bar") {
++  sources = [
++    "command_bar_features.cc",
++    "command_bar_features.h",
++    "command_bar_internals_source.cc",
++    "command_bar_internals_source.h",
++    "command_bar_model.cc",
++    "command_bar_model.h",
++    "command_bar_sources.cc",
++    "command_bar_sources.h",
++    "command_bar_view.cc",
++    "command_bar_view.h",
++  ]
++  public_deps = [
++    ":rows",
++    "//base",
++    "//components/omnibox/browser",
++    "//components/tabs:public",
++    "//ui/base",
++    "//ui/base/unowned_user_data",
++    "//ui/events:events_base",
++    "//ui/gfx/geometry",
++    "//ui/views",
++    "//url",
++  ]
++  deps = [
++    "//chrome/app:command_ids",
++    "//chrome/app:generated_resources",
++    "//chrome/browser/autocomplete",
++    "//chrome/browser/browserlt:sidebar_style",
++    "//chrome/browser/browserlt/sidebar",
++    "//chrome/browser/browserlt/spaces",
++    "//chrome/browser/favicon",
++    "//chrome/browser/history",
++    "//chrome/browser/profiles:profile",
++    "//chrome/browser/search_engines",
++    "//chrome/browser/sessions",
++    "//chrome/browser/ui:browser_commands",
++    "//chrome/browser/ui:browser_live_tab_context",
++    "//chrome/browser/ui/browser_window",
++    "//chrome/browser/ui/navigator",
++    "//chrome/browser/ui/tabs:tab_strip",
++    "//chrome/browser/ui/views/frame:browser_view_header",
++    "//components/favicon/content",
++    "//components/favicon/core",
++    "//components/favicon_base",
++    "//components/history/core/browser",
++    "//components/keyed_service/core",
++    "//components/search_engines",
++    "//components/sessions",
++    "//components/url_formatter",
++    "//components/vector_icons",
++    "//content/public/browser",
++    "//net",
++    "//skia",
++    "//third_party/metrics_proto",
++    "//ui/accessibility",
++    "//ui/color",
++    "//ui/events",
++    "//ui/gfx",
++  ]
++}
++
++# Hosted by
++# //chrome/services/reading_mode_metrics:reading_mode_metrics_unittests, the
++# smallest test binary in //chrome that builds in this tree.
++source_set("rows_unittests") {
++  testonly = true
++  sources = [ "command_bar_rows_unittest.cc" ]
++  deps = [
++    ":rows",
++    "//base",
++    "//testing/gtest",
++    "//url",
++  ]
++}
+--- /dev/null
++++ b/chrome/browser/browserlt/command_bar/command_bar_features.cc
+@@ -0,0 +1,18 @@
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this
++// file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++#include "chrome/browser/browserlt/command_bar/command_bar_features.h"
++
++#include "base/command_line.h"
++
++namespace browserlt {
++
++BASE_FEATURE(kLtCommandBar, base::FEATURE_ENABLED_BY_DEFAULT);
++
++bool TestActionsAllowed() {
++  return base::CommandLine::ForCurrentProcess()->HasSwitch(
++      kLtTestActionsSwitch);
++}
++
++}  // namespace browserlt
+--- /dev/null
++++ b/chrome/browser/browserlt/command_bar/command_bar_features.h
+@@ -0,0 +1,28 @@
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this
++// file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++#ifndef CHROME_BROWSER_BROWSERLT_COMMAND_BAR_COMMAND_BAR_FEATURES_H_
++#define CHROME_BROWSER_BROWSERLT_COMMAND_BAR_COMMAND_BAR_FEATURES_H_
++
++#include "base/feature_list.h"
++
++namespace browserlt {
++
++// The command bar: the small search pop-up that Cmd+T and Cmd+L open on top
++// of the page. On by default; --disable-features=LtCommandBar switches it
++// off, and Cmd+T and Cmd+L then do what Chromium does (a new tab, focus the
++// address bar).
++BASE_DECLARE_FEATURE(kLtCommandBar);
++
++// Command line switch that lets chrome://lt-command-bar-internals/ run test
++// actions (open the bar, type, choose a row). Without it the page only
++// reports that test actions are off.
++inline constexpr char kLtTestActionsSwitch[] = "lt-test-actions";
++
++// Whether the test switch is on the command line of this process.
++bool TestActionsAllowed();
++
++}  // namespace browserlt
++
++#endif  // CHROME_BROWSER_BROWSERLT_COMMAND_BAR_COMMAND_BAR_FEATURES_H_
+--- /dev/null
++++ b/chrome/browser/browserlt/command_bar/command_bar_internals_source.cc
+@@ -0,0 +1,215 @@
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this
++// file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++#include "chrome/browser/browserlt/command_bar/command_bar_internals_source.h"
++
++#include <memory>
++#include <utility>
++
++#include "base/feature_list.h"
++#include "base/json/json_writer.h"
++#include "base/memory/ref_counted_memory.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/values.h"
++#include "chrome/browser/browserlt/command_bar/command_bar_features.h"
++#include "chrome/browser/browserlt/command_bar/command_bar_model.h"
++#include "chrome/browser/browserlt/command_bar/command_bar_rows.h"
++#include "chrome/browser/browserlt/command_bar/command_bar_view.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/views/frame/browser_view.h"
++#include "components/tabs/public/tab_interface.h"
++#include "content/public/browser/browser_thread.h"
++#include "content/public/browser/web_contents.h"
++#include "net/base/url_util.h"
++#include "ui/events/keycodes/keyboard_codes.h"
++#include "ui/gfx/geometry/rect.h"
++#include "ui/views/widget/widget.h"
++#include "url/gurl.h"
++
++namespace browserlt::command_bar {
++
++namespace {
++
++const char* KindName(RowKind kind) {
++  switch (kind) {
++    case RowKind::kOpenTab:
++      return "open_tab";
++    case RowKind::kBookmark:
++      return "bookmark";
++    case RowKind::kHistory:
++      return "history";
++    case RowKind::kRecentlyClosed:
++      return "recently_closed";
++    case RowKind::kAction:
++      return "action";
++    case RowKind::kSearch:
++      return "search";
++    case RowKind::kUrl:
++      return "url";
++  }
++  return "";
++}
++
++// The key a ?key= value names, or VKEY_UNKNOWN.
++ui::KeyboardCode KeyFor(const std::string& name) {
++  if (name == "down") {
++    return ui::VKEY_DOWN;
++  }
++  if (name == "up") {
++    return ui::VKEY_UP;
++  }
++  if (name == "tab") {
++    return ui::VKEY_TAB;
++  }
++  if (name == "enter") {
++    return ui::VKEY_RETURN;
++  }
++  if (name == "esc") {
++    return ui::VKEY_ESCAPE;
++  }
++  return ui::VKEY_UNKNOWN;
++}
++
++// Runs the action in the query of `url` on `window`, if any. Returns what to
++// report; empty when there was no action.
++base::DictValue RunAction(const GURL& url, BrowserWindowInterface* window) {
++  base::DictValue action;
++  std::string value;
++  if (net::GetValueForKeyInQuery(url, "open", &value)) {
++    // As Cmd+T and Cmd+L do, but never Chromium's commands: with the feature
++    // off nothing opens.
++    const bool valid = window && (value == "new" || value == "edit") &&
++                       base::FeatureList::IsEnabled(kLtCommandBar);
++    if (valid) {
++      ShowCommandBar(window,
++                     value == "edit" ? Mode::kEditCurrent : Mode::kNewTab);
++    }
++    action.Set("opened", valid && GetCommandBar(window) != nullptr);
++  } else if (net::GetValueForKeyInQuery(url, "type", &value)) {
++    // `value` is already unescaped.
++    CommandBarView* const bar = GetCommandBar(window);
++    if (bar) {
++      bar->SetTextForTesting(base::UTF8ToUTF16(value));
++    }
++    action.Set("typed", bar != nullptr);
++  } else if (net::GetValueForKeyInQuery(url, "key", &value)) {
++    CommandBarView* const bar = GetCommandBar(window);
++    const ui::KeyboardCode key = KeyFor(value);
++    // For enter: whether the selected row ran.
++    action.Set("pressed",
++               bar && key != ui::VKEY_UNKNOWN && bar->PressForTesting(key));
++  }
++  return action;
++}
++
++base::ListValue RectValue(const gfx::Rect& rect) {
++  return base::ListValue()
++      .Append(rect.x())
++      .Append(rect.y())
++      .Append(rect.width())
++      .Append(rect.height());
++}
++
++// The bar of `window` as the answer shows it.
++void DescribeBar(BrowserWindowInterface* window, base::DictValue& answer) {
++  CommandBarView* const bar = GetCommandBar(window);
++  answer.Set("open", bar != nullptr);
++  if (!bar) {
++    return;
++  }
++  const CommandBarModel& model = bar->model();
++  answer.Set("mode", model.mode() == Mode::kEditCurrent ? "edit" : "new");
++  answer.Set("text", base::UTF16ToUTF8(bar->GetTextForTesting()));
++  answer.Set("selected", static_cast<int>(model.selected()));
++  base::ListValue rows;
++  for (const Row& row : model.rows()) {
++    base::DictValue dict;
++    dict.Set("kind", KindName(row.kind));
++    dict.Set("title", base::UTF16ToUTF8(row.title));
++    dict.Set("url", row.url.is_valid() ? row.url.spec() : std::string());
++    dict.Set("space", row.space_id);
++    dict.Set("action", row.action_id);
++    rows.Append(std::move(dict));
++  }
++  answer.Set("rows", std::move(rows));
++
++  // Where the bar is, and what it is placed in, in screen coordinates
++  // [x, y, width, height]: the page area it is centred on ("area") and the
++  // browser window ("window").
++  if (bar->GetWidget()) {
++    answer.Set("bounds",
++               RectValue(bar->GetWidget()->GetWindowBoundsInScreen()));
++  }
++  BrowserView* const browser_view =
++      BrowserView::GetBrowserViewForBrowser(window);
++  if (browser_view && browser_view->contents_container()) {
++    answer.Set("area", RectValue(browser_view->contents_container()
++                                     ->GetBoundsInScreen()));
++  }
++  if (browser_view && browser_view->GetWidget()) {
++    answer.Set("window", RectValue(browser_view->GetWidget()
++                                       ->GetWindowBoundsInScreen()));
++  }
++}
++
++}  // namespace
++
++void RegisterInternalsSource(Profile* profile) {
++  // ShouldReplaceExistingSource() is false: a second call keeps the first.
++  content::URLDataSource::Add(profile,
++                              std::make_unique<CommandBarInternalsSource>());
++}
++
++CommandBarInternalsSource::CommandBarInternalsSource() = default;
++
++CommandBarInternalsSource::~CommandBarInternalsSource() = default;
++
++std::string CommandBarInternalsSource::GetSource() {
++  return kCommandBarInternalsHost;
++}
++
++std::string CommandBarInternalsSource::GetMimeType(const GURL& url) {
++  return "text/plain";
++}
++
++bool CommandBarInternalsSource::AllowCaching() {
++  return false;
++}
++
++bool CommandBarInternalsSource::ShouldReplaceExistingSource() {
++  return false;
++}
++
++void CommandBarInternalsSource::StartDataRequest(
++    const GURL& url,
++    const content::WebContents::Getter& wc_getter,
++    content::URLDataSource::GotDataCallback callback) {
++  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
++
++  base::DictValue answer;
++  answer.Set("enabled", base::FeatureList::IsEnabled(kLtCommandBar));
++  answer.Set("test_actions", TestActionsAllowed());
++  if (TestActionsAllowed()) {
++    // The window this page is in.
++    content::WebContents* const contents = wc_getter.Run();
++    tabs::TabInterface* const page_tab =
++        contents ? tabs::TabInterface::MaybeGetFromContents(contents) : nullptr;
++    BrowserWindowInterface* const window =
++        page_tab ? page_tab->GetBrowserWindowInterface() : nullptr;
++
++    base::DictValue action = RunAction(url, window);
++    DescribeBar(window, answer);
++    if (!action.empty()) {
++      answer.Set("action", std::move(action));
++    }
++  }
++
++  std::move(callback).Run(base::MakeRefCounted<base::RefCountedString>(
++      base::WriteJsonWithOptions(answer,
++                                 base::JsonOptions::OPTIONS_PRETTY_PRINT)
++          .value_or(std::string())));
++}
++
++}  // namespace browserlt::command_bar
+--- /dev/null
++++ b/chrome/browser/browserlt/command_bar/command_bar_internals_source.h
+@@ -0,0 +1,59 @@
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this
++// file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++#ifndef CHROME_BROWSER_BROWSERLT_COMMAND_BAR_COMMAND_BAR_INTERNALS_SOURCE_H_
++#define CHROME_BROWSER_BROWSERLT_COMMAND_BAR_COMMAND_BAR_INTERNALS_SOURCE_H_
++
++#include <string>
++
++#include "content/public/browser/url_data_source.h"
++
++class Profile;
++
++namespace browserlt::command_bar {
++
++inline constexpr char kCommandBarInternalsHost[] = "lt-command-bar-internals";
++
++// Adds chrome://lt-command-bar-internals/ to `profile`. Called for every
++// browser window (incognito ones too); a profile that has the page already
++// keeps it.
++void RegisterInternalsSource(Profile* profile);
++
++// chrome://lt-command-bar-internals/: the command bar of the window the page
++// is in, as JSON (text/plain). A debug page for tests; plain data, no WebUI,
++// no script.
++//
++// Without --lt-test-actions the answer is only {"enabled", "test_actions":
++// false} and nothing runs. With it, the answer describes the bar ("open",
++// and while open "mode" new|edit, "text", "selected", "rows"), and the query
++// can act on the window the page is in (one action per request):
++//   ?open=new|edit                 opens the bar as Cmd+T / Cmd+L do
++//   ?type=<text>                   replaces the bar's text
++//   ?key=down|up|tab|enter|esc     presses that key in the bar
++// The answer is the state after the action; "action" reports what ran. Rows
++// arrive asynchronously, so a test polls. An action runs again when the page
++// is reloaded; load the plain URL to only read. Web pages cannot open
++// chrome:// URLs, so they cannot reach this.
++class CommandBarInternalsSource : public content::URLDataSource {
++ public:
++  CommandBarInternalsSource();
++  CommandBarInternalsSource(const CommandBarInternalsSource&) = delete;
++  CommandBarInternalsSource& operator=(const CommandBarInternalsSource&) =
++      delete;
++  ~CommandBarInternalsSource() override;
++
++  // content::URLDataSource:
++  std::string GetSource() override;
++  std::string GetMimeType(const GURL& url) override;
++  bool AllowCaching() override;
++  bool ShouldReplaceExistingSource() override;
++  void StartDataRequest(
++      const GURL& url,
++      const content::WebContents::Getter& wc_getter,
++      content::URLDataSource::GotDataCallback callback) override;
++};
++
++}  // namespace browserlt::command_bar
++
++#endif  // CHROME_BROWSER_BROWSERLT_COMMAND_BAR_COMMAND_BAR_INTERNALS_SOURCE_H_
+--- /dev/null
++++ b/chrome/browser/browserlt/command_bar/command_bar_model.cc
+@@ -0,0 +1,366 @@
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this
++// file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++#include "chrome/browser/browserlt/command_bar/command_bar_model.h"
++
++#include <set>
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_util.h"
++#include "chrome/app/chrome_command_ids.h"
++#include "chrome/browser/autocomplete/chrome_autocomplete_provider_client.h"
++#include "chrome/browser/autocomplete/chrome_autocomplete_scheme_classifier.h"
++#include "chrome/browser/browserlt/command_bar/command_bar_sources.h"
++#include "chrome/browser/browserlt/spaces/space_service.h"
++#include "chrome/browser/browserlt/spaces/space_service_factory.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/sessions/tab_restore_service_factory.h"
++#include "chrome/browser/ui/browser_commands.h"
++#include "chrome/browser/ui/browser_live_tab_context.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/navigator/browser_navigator.h"
++#include "chrome/browser/ui/navigator/browser_navigator_params.h"
++#include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "chrome/grit/generated_resources.h"
++#include "components/omnibox/browser/autocomplete_controller_config.h"
++#include "components/omnibox/browser/autocomplete_enums.h"
++#include "components/omnibox/browser/autocomplete_input.h"
++#include "components/omnibox/browser/autocomplete_match.h"
++#include "components/omnibox/browser/autocomplete_match_type.h"
++#include "components/omnibox/browser/autocomplete_result.h"
++#include "components/sessions/core/session_id.h"
++#include "components/sessions/core/tab_restore_service.h"
++#include "components/url_formatter/url_formatter.h"
++#include "third_party/metrics_proto/omnibox_event.pb.h"
++#include "third_party/metrics_proto/omnibox_input_type.pb.h"
++#include "ui/base/base_window.h"
++#include "ui/base/l10n/l10n_util.h"
++#include "ui/base/page_transition_types.h"
++#include "ui/base/window_open_disposition.h"
++#include "url/gurl.h"
++#include "url/url_constants.h"
++
++namespace browserlt::command_bar {
++
++namespace {
++
++tabs::TabHandle ActiveTabHandle(BrowserWindowInterface* window, Mode mode) {
++  if (mode != Mode::kEditCurrent) {
++    return tabs::TabHandle::Null();
++  }
++  tabs::TabInterface* const tab = window->GetActiveTabInterface();
++  return tab ? tab->GetHandle() : tabs::TabHandle::Null();
++}
++
++}  // namespace
++
++CommandBarModel::CommandBarModel(BrowserWindowInterface* window,
++                                 Mode mode,
++                                 base::RepeatingClosure on_rows_changed)
++    : window_(window),
++      mode_(mode),
++      on_rows_changed_(std::move(on_rows_changed)),
++      edit_tab_(ActiveTabHandle(window, mode)),
++      controller_(std::make_unique<AutocompleteController>(
++          std::make_unique<ChromeAutocompleteProviderClient>(
++              window->GetProfile()),
++          AutocompleteControllerConfig{.provider_types = kProviderTypes,
++                                       .disable_ml = true})) {
++  controller_->AddObserver(this);
++}
++
++CommandBarModel::~CommandBarModel() {
++  // Before the controller goes: its teardown may still notify.
++  controller_->RemoveObserver(this);
++}
++
++void CommandBarModel::SetText(const std::u16string& text) {
++  // A late history answer must not overwrite the rows of newer text.
++  history_tracker_.TryCancelAll();
++  selected_ = 0;
++  text_ = text;
++  query_ = Normalize(text);
++  Profile* const profile = window_->GetProfile();
++
++  if (query_.empty()) {
++    input_is_url_ = false;
++    // Stop() may notify; OnResultChanged() ignores that while query_ is
++    // empty.
++    controller_->Stop(AutocompleteStopReason::kClobbered);
++    SetRows(EmptyBarRows(OpenTabRows(window_, u""), {}));
++    RecentHistoryRows(profile,
++                      base::BindOnce(&CommandBarModel::OnHistoryRows,
++                                     weak_factory_.GetWeakPtr()),
++                      &history_tracker_);
++    return;
++  }
++
++  const ChromeAutocompleteSchemeClassifier classifier(profile);
++  const AutocompleteInput input(text, metrics::OmniboxEventProto::OTHER,
++                                classifier);
++  input_is_url_ = input.type() == metrics::OmniboxInputType::URL;
++  controller_->Start(input);
++  UpdateTypedRows();
++}
++
++void CommandBarModel::Move(int delta) {
++  if (rows_.empty()) {
++    return;
++  }
++  const int count = static_cast<int>(rows_.size());
++  const int moved = (static_cast<int>(selected_) + delta % count + count) %
++                    count;
++  selected_ = static_cast<size_t>(moved);
++  on_rows_changed_.Run();
++}
++
++bool CommandBarModel::Choose() {
++  if (rows_.empty() || selected_ >= rows_.size()) {
++    return false;
++  }
++  // A copy: what follows can change the tabs, the Spaces and so the rows.
++  const Row row = rows_[selected_];
++  switch (row.kind) {
++    case RowKind::kOpenTab:
++      return SwitchToTab(row);
++    case RowKind::kUrl:
++    case RowKind::kBookmark:
++    case RowKind::kHistory:
++    case RowKind::kSearch:
++      return OpenUrl(row.url, row.kind);
++    case RowKind::kRecentlyClosed:
++      return RestoreClosedTab(row.restore_id);
++    case RowKind::kAction:
++      return RunAction(row.action_id);
++  }
++  return false;
++}
++
++void CommandBarModel::OnResultChanged(AutocompleteController* controller,
++                                      bool default_match_changed) {
++  if (query_.empty()) {
++    return;
++  }
++  UpdateTypedRows();
++}
++
++void CommandBarModel::OnHistoryRows(std::vector<Row> history) {
++  if (!query_.empty()) {
++    return;
++  }
++  SetRows(EmptyBarRows(OpenTabRows(window_, u""), std::move(history)));
++}
++
++void CommandBarModel::UpdateTypedRows() {
++  Profile* const profile = window_->GetProfile();
++  SetRows(TypedRows(OpenTabRows(window_, query_), ControllerRows(),
++                    ActionRows(window_, query_),
++                    RecentlyClosedRows(profile, query_),
++                    SearchRow(profile, text_), input_is_url_));
++}
++
++void CommandBarModel::SetRows(std::vector<Row> rows) {
++  rows_ = std::move(rows);
++  if (selected_ >= rows_.size()) {
++    selected_ = rows_.empty() ? 0 : rows_.size() - 1;
++  }
++  on_rows_changed_.Run();
++}
++
++std::vector<Row> CommandBarModel::ControllerRows() const {
++  std::vector<Row> rows;
++  for (const AutocompleteMatch& match : controller_->result()) {
++    if (!match.destination_url.is_valid() ||
++        AutocompleteMatch::IsSearchType(match.type)) {
++      continue;
++    }
++    // "Go to what you typed" only for text that is an address: plain words
++    // must never become http://<words>/ (a host name lookup of the text).
++    if (match.type == omnibox::AutocompleteMatchType::kUrlWhatYouTyped &&
++        !input_is_url_) {
++      continue;
++    }
++    Row row;
++    row.url = match.destination_url;
++    row.relevance = match.relevance;
++    if (match.provider &&
++        match.provider->type() == AutocompleteProvider::Type::kBookmark) {
++      row.kind = RowKind::kBookmark;
++      row.detail = l10n_util::GetStringUTF16(IDS_LT_COMMAND_BAR_BOOKMARK);
++    } else if (match.type ==
++               omnibox::AutocompleteMatchType::kUrlWhatYouTyped) {
++      row.kind = RowKind::kUrl;
++    } else {
++      row.kind = RowKind::kHistory;
++      row.detail = l10n_util::GetStringUTF16(IDS_LT_COMMAND_BAR_HISTORY);
++    }
++    if (row.kind == RowKind::kUrl) {
++      row.title = url_formatter::FormatUrl(row.url);
++    } else {
++      row.title =
++          match.description.empty() ? match.contents : match.description;
++    }
++    rows.push_back(std::move(row));
++  }
++  return rows;
++}
++
++bool CommandBarModel::OpenUrl(const GURL& url,
++                              RowKind kind,
++                              bool force_new_tab) {
++  // The bar never runs script, whatever row it came from (a typed address,
++  // a bookmarklet, a history entry).
++  if (!url.is_valid() || url.SchemeIs(url::kJavaScriptScheme)) {
++    return false;
++  }
++  WindowOpenDisposition disposition =
++      WindowOpenDisposition::NEW_FOREGROUND_TAB;
++  content::WebContents* source = nullptr;
++  if (mode_ == Mode::kEditCurrent && !force_new_tab) {
++    // The tab Cmd+L was opened on, while it is still in this window;
++    // otherwise a new tab.
++    tabs::TabInterface* const tab = edit_tab_.Get();
++    if (tab && tab->GetBrowserWindowInterface() == window_ &&
++        tab->GetContents()) {
++      disposition = WindowOpenDisposition::CURRENT_TAB;
++      source = tab->GetContents();
++    }
++  }
++  NavigateParams params(window_, url,
++                        kind == RowKind::kBookmark
++                            ? ui::PAGE_TRANSITION_AUTO_BOOKMARK
++                            : ui::PAGE_TRANSITION_TYPED);
++  params.disposition = disposition;
++  params.source_contents = source;
++  Navigate(&params);
++  return true;
++}
++
++bool CommandBarModel::SwitchToTab(const Row& row) {
++  BrowserWindowInterface* const window = window_;
++  const tabs::TabHandle handle(row.tab_handle);
++  tabs::TabInterface* tab = handle.Get();
++  if (!tab || !tab->GetBrowserWindowInterface()) {
++    // Closed since the list was built: open its address in a new tab.
++    return OpenUrl(row.url, RowKind::kUrl, /*force_new_tab=*/true);
++  }
++  BrowserWindowInterface* tab_window = tab->GetBrowserWindowInterface();
++  SpaceService* const spaces =
++      SpaceServiceFactory::GetForProfile(tab_window->GetProfile());
++  if (spaces && row.space_id != 0 && spaces->ShowsSpaces(tab_window) &&
++      spaces->GetActiveSpace(tab_window) != row.space_id) {
++    spaces->SwitchTo(tab_window, row.space_id);
++    // Switching moves and re-pins tabs: find the tab again.
++    tab = handle.Get();
++    if (!tab || !tab->GetBrowserWindowInterface()) {
++      return OpenUrl(row.url, RowKind::kUrl, /*force_new_tab=*/true);
++    }
++    tab_window = tab->GetBrowserWindowInterface();
++  }
++  TabStripModel* const tab_strip = tab_window->GetTabStripModel();
++  const int index = tab_strip->GetIndexOfTab(tab);
++  if (index == TabStripModel::kNoTab) {
++    return OpenUrl(row.url, RowKind::kUrl, /*force_new_tab=*/true);
++  }
++  tab_strip->ActivateTabAt(index);
++  if (tab_window != window) {
++    tab_window->GetWindow()->Activate();
++  }
++  return true;
++}
++
++bool CommandBarModel::RestoreClosedTab(int restore_id) {
++  sessions::TabRestoreService* const service =
++      TabRestoreServiceFactory::GetForProfile(window_->GetProfile());
++  sessions::LiveTabContext* const context =
++      BrowserLiveTabContext::From(window_);
++  if (!service || !context) {
++    return false;
++  }
++  return service
++      ->RestoreEntryById(context, SessionID::FromSerializedValue(restore_id),
++                         WindowOpenDisposition::NEW_FOREGROUND_TAB)
++      .has_value();
++}
++
++bool CommandBarModel::RunAction(const std::string& action_id) {
++  if (action_id == "new-space") {
++    return CreateAndShowSpace();
++  }
++  if (base::StartsWith(action_id, "space:")) {
++    int id = 0;
++    SpaceService* const spaces =
++        SpaceServiceFactory::GetForProfile(window_->GetProfile());
++    if (!spaces ||
++        !base::StringToInt(std::string_view(action_id).substr(6), &id)) {
++      return false;
++    }
++    for (const Space& space : spaces->GetSpaces()) {
++      if (space.id == id) {
++        spaces->SwitchTo(window_, id);
++        return true;
++      }
++    }
++    return false;
++  }
++  int command = 0;
++  if (action_id == "copy-url") {
++    command = IDC_COPY_URL;
++  } else if (action_id == "pin-tab" || action_id == "unpin-tab") {
++    // Toggles; the same command as Cmd+D (patch 0012).
++    command = IDC_WINDOW_PIN_TAB;
++  } else if (action_id == "toggle-sidebar") {
++    command = IDC_TOGGLE_VERTICAL_TABS_COLLAPSE;
++  } else if (action_id == "clear-history") {
++    command = IDC_CLEAR_BROWSING_DATA;
++  } else {
++    return false;
++  }
++  return chrome::ExecuteCommand(window_, command);
++}
++
++bool CommandBarModel::CreateAndShowSpace() {
++  BrowserWindowInterface* const window = window_;
++  SpaceService* const spaces =
++      SpaceServiceFactory::GetForProfile(window->GetProfile());
++  if (!spaces) {
++    return false;
++  }
++  const std::vector<Space> existing = spaces->GetSpaces();
++  std::set<std::u16string> names;
++  std::set<SkColor> colours;
++  for (const Space& space : existing) {
++    names.insert(space.name);
++    colours.insert(space.colour);
++  }
++  // "Space 2", "Space 3", ...: the first that is free.
++  std::u16string name;
++  for (int n = 2;; ++n) {
++    name = u"Space " + base::NumberToString16(n);
++    if (!names.contains(name)) {
++      break;
++    }
++  }
++  const base::span<const SpaceColour> offered = GetSpaceColours();
++  if (offered.empty()) {
++    return false;
++  }
++  SkColor colour = offered.front().colour;
++  for (const SpaceColour& candidate : offered) {
++    if (!colours.contains(candidate.colour)) {
++      colour = candidate.colour;
++      break;
++    }
++  }
++  const SpaceId id = spaces->CreateSpace(std::move(name), colour);
++  if (!id) {
++    return false;
++  }
++  spaces->SwitchTo(window, id);
++  return true;
++}
++
++}  // namespace browserlt::command_bar
+--- /dev/null
++++ b/chrome/browser/browserlt/command_bar/command_bar_model.h
+@@ -0,0 +1,148 @@
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this
++// file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++#ifndef CHROME_BROWSER_BROWSERLT_COMMAND_BAR_COMMAND_BAR_MODEL_H_
++#define CHROME_BROWSER_BROWSERLT_COMMAND_BAR_COMMAND_BAR_MODEL_H_
++
++#include <stddef.h>
++
++#include <memory>
++#include <string>
++#include <vector>
++
++#include "base/functional/callback.h"
++#include "base/memory/raw_ptr.h"
++#include "base/memory/weak_ptr.h"
++#include "base/task/cancelable_task_tracker.h"
++#include "chrome/browser/browserlt/command_bar/command_bar_rows.h"
++#include "components/omnibox/browser/autocomplete_controller.h"
++#include "components/omnibox/browser/autocomplete_provider.h"
++#include "components/tabs/public/tab_interface.h"
++
++class BrowserWindowInterface;
++class GURL;
++
++namespace browserlt::command_bar {
++
++// What the bar was opened for: Cmd+T opens pages in a new tab, Cmd+L in the
++// tab it was opened on.
++enum class Mode { kNewTab, kEditCurrent };
++
++// The only autocomplete providers the bar creates. All of them read local
++// data (bookmarks, history, shortcuts, chrome:// pages); none of them sends
++// what is typed anywhere.
++inline constexpr int kProviderTypes =
++    static_cast<int>(AutocompleteProvider::Type::kBookmark |
++                     AutocompleteProvider::Type::kBuiltin |
++                     AutocompleteProvider::Type::kHistoryQuick |
++                     AutocompleteProvider::Type::kHistoryUrl |
++                     AutocompleteProvider::Type::kShortcuts);
++
++// Providers that contact the network, read the clipboard or list things the
++// bar lists itself. None of them may ever be in kProviderTypes.
++inline constexpr int kForbiddenProviderTypes =
++    static_cast<int>(AutocompleteProvider::Type::kSearch |
++                     AutocompleteProvider::Type::kKeyword |
++                     AutocompleteProvider::Type::kZeroSuggest |
++                     AutocompleteProvider::Type::kZeroSuggestLocalHistory |
++                     AutocompleteProvider::Type::kDocument |
++                     AutocompleteProvider::Type::kClipboard |
++                     AutocompleteProvider::Type::kOnDeviceHead |
++                     AutocompleteProvider::Type::kVoiceSuggest |
++                     AutocompleteProvider::Type::kHistoryEmbeddings |
++                     AutocompleteProvider::Type::kHistoryClusterProvider |
++                     AutocompleteProvider::Type::kHistoryFuzzy |
++                     AutocompleteProvider::Type::kFeaturedSearch |
++                     AutocompleteProvider::Type::kEnterpriseSearchAggregator |
++                     AutocompleteProvider::Type::kContextualSearch |
++                     AutocompleteProvider::Type::kCrossDeviceTab |
++                     AutocompleteProvider::Type::kUnscopedExtension |
++                     AutocompleteProvider::Type::kMostVisitedSites |
++                     AutocompleteProvider::Type::kQueryTile |
++                     AutocompleteProvider::Type::kOpenTab |
++                     AutocompleteProvider::Type::kTabGroup |
++                     AutocompleteProvider::Type::kRecentlyClosedTabs |
++                     AutocompleteProvider::Type::kCalculator |
++                     AutocompleteProvider::Type::kVerbatimMatch);
++static_assert((kProviderTypes & kForbiddenProviderTypes) == 0,
++              "the command bar must not create a provider that can send "
++              "what is typed anywhere");
++
++// The rows of the bar for one window, the selected row, and what choosing a
++// row does. Lives as long as the bar's view, which closes with its window.
++class CommandBarModel : public AutocompleteController::Observer {
++ public:
++  // `window` must outlive the model. In kEditCurrent mode the tab that is
++  // active in `window` now is the one pages open in. `on_rows_changed` runs
++  // whenever rows() or selected() changed; not from the constructor, so call
++  // SetText() once to fill the bar.
++  CommandBarModel(BrowserWindowInterface* window,
++                  Mode mode,
++                  base::RepeatingClosure on_rows_changed);
++  CommandBarModel(const CommandBarModel&) = delete;
++  CommandBarModel& operator=(const CommandBarModel&) = delete;
++  ~CommandBarModel() override;
++
++  // Starts a query for `text`. With nothing but whitespace: the empty-bar
++  // list (open tabs, then recent history when it arrives).
++  void SetText(const std::u16string& text);
++
++  const std::vector<Row>& rows() const { return rows_; }
++  size_t selected() const { return selected_; }
++
++  // Moves the selection by `delta` rows, wrapping around at either end.
++  void Move(int delta);
++
++  // Runs the selected row. Returns false when nothing was done: no rows, a
++  // javascript: address, or the row's target is gone and has no fallback.
++  bool Choose();
++
++  Mode mode() const { return mode_; }
++
++ private:
++  // AutocompleteController::Observer:
++  void OnResultChanged(AutocompleteController* controller,
++                       bool default_match_changed) override;
++
++  void OnHistoryRows(std::vector<Row> history);
++
++  // Rebuilds the typed rows from the controller's result and our sources.
++  void UpdateTypedRows();
++  // Replaces the rows, keeps the selection in range, and tells the view.
++  void SetRows(std::vector<Row> rows);
++
++  // The controller's current matches as rows.
++  std::vector<Row> ControllerRows() const;
++
++  // Opens `url` as the mode says, or in a new foreground tab whatever the
++  // mode when `force_new_tab`. False for a javascript: URL.
++  bool OpenUrl(const GURL& url, RowKind kind, bool force_new_tab = false);
++  bool SwitchToTab(const Row& row);
++  bool RunAction(const std::string& action_id);
++  bool RestoreClosedTab(int restore_id);
++  bool CreateAndShowSpace();
++
++  const raw_ptr<BrowserWindowInterface> window_;
++  const Mode mode_;
++  const base::RepeatingClosure on_rows_changed_;
++  // The tab Cmd+L was opened on. Null in kNewTab mode.
++  const tabs::TabHandle edit_tab_;
++
++  std::unique_ptr<AutocompleteController> controller_;
++  // The normalized text; empty shows the empty-bar list.
++  std::u16string query_;
++  // The text as typed, for the search row.
++  std::u16string text_;
++  bool input_is_url_ = false;
++
++  std::vector<Row> rows_;
++  size_t selected_ = 0;
++
++  base::CancelableTaskTracker history_tracker_;
++  base::WeakPtrFactory<CommandBarModel> weak_factory_{this};
++};
++
++}  // namespace browserlt::command_bar
++
++#endif  // CHROME_BROWSER_BROWSERLT_COMMAND_BAR_COMMAND_BAR_MODEL_H_
+--- /dev/null
++++ b/chrome/browser/browserlt/command_bar/command_bar_rows.cc
+@@ -0,0 +1,193 @@
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this
++// file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++#include "chrome/browser/browserlt/command_bar/command_bar_rows.h"
++
++#include <set>
++#include <utility>
++
++#include "base/i18n/case_conversion.h"
++#include "base/strings/string_util.h"
++#include "base/strings/utf_string_conversions.h"
++#include "third_party/icu/source/common/unicode/uchar.h"
++#include "third_party/icu/source/common/unicode/utf16.h"
++
++namespace browserlt::command_bar {
++
++namespace {
++
++// Splits on every character that is not a letter or a digit.
++std::vector<std::u16string> SplitWords(std::u16string_view text) {
++  std::vector<std::u16string> words;
++  std::u16string current;
++  const int32_t length = static_cast<int32_t>(text.size());
++  int32_t i = 0;
++  while (i < length) {
++    UChar32 c;
++    const int32_t start = i;
++    U16_NEXT(text.data(), i, length, c);
++    if (u_isalnum(c)) {
++      current.append(text.substr(start, i - start));
++    } else if (!current.empty()) {
++      words.push_back(std::move(current));
++      current.clear();
++    }
++  }
++  if (!current.empty()) {
++    words.push_back(std::move(current));
++  }
++  return words;
++}
++
++// The key rows are deduplicated by: the URL without its fragment. Empty for
++// rows without a usable URL (actions), which are never deduplicated.
++std::string DedupeKey(const Row& row) {
++  if (row.url.is_empty() || !row.url.is_valid()) {
++    return std::string();
++  }
++  return row.url.GetWithoutRef().spec();
++}
++
++// Appends `rows` to `out`, skipping rows whose URL is in `seen` (and adding
++// the URLs of the rows it keeps), until `out` holds `limit` rows.
++void AppendDeduped(std::vector<Row>& rows,
++                   std::set<std::string>& seen,
++                   size_t limit,
++                   std::vector<Row>& out) {
++  for (Row& row : rows) {
++    if (out.size() >= limit) {
++      return;
++    }
++    const std::string key = DedupeKey(row);
++    if (!key.empty() && !seen.insert(key).second) {
++      continue;
++    }
++    out.push_back(std::move(row));
++  }
++}
++
++}  // namespace
++
++std::u16string Normalize(std::u16string_view text) {
++  return base::i18n::FoldCase(base::TrimWhitespace(text, base::TRIM_ALL));
++}
++
++bool Matches(std::u16string_view normalized_query, const Row& row) {
++  const std::vector<std::u16string> query_words = SplitWords(normalized_query);
++  if (query_words.empty()) {
++    return true;
++  }
++  std::u16string haystack = row.title;
++  haystack.push_back(u' ');
++  haystack += base::UTF8ToUTF16(row.url.spec());
++  const std::vector<std::u16string> row_words =
++      SplitWords(base::i18n::FoldCase(haystack));
++  for (const std::u16string& query_word : query_words) {
++    bool found = false;
++    for (const std::u16string& row_word : row_words) {
++      if (row_word.starts_with(query_word)) {
++        found = true;
++        break;
++      }
++    }
++    if (!found) {
++      return false;
++    }
++  }
++  return true;
++}
++
++std::vector<Row> EmptyBarRows(std::vector<Row> open_tabs,
++                              std::vector<Row> recent) {
++  std::vector<Row> out;
++  std::set<std::string> seen;
++  // Open tabs are never dropped, not even two tabs on the same page: each is
++  // a place to switch to. Every tab counts for dedupe, also those cut off by
++  // the cap, so a recent row never repeats a tab.
++  for (const Row& tab : open_tabs) {
++    const std::string key = DedupeKey(tab);
++    if (!key.empty()) {
++      seen.insert(key);
++    }
++  }
++  for (Row& tab : open_tabs) {
++    if (out.size() >= kMaxRows) {
++      return out;
++    }
++    out.push_back(std::move(tab));
++  }
++  AppendDeduped(recent, seen, kMaxRows, out);
++  return out;
++}
++
++std::vector<Row> TypedRows(std::vector<Row> open_tabs,
++                           std::vector<Row> controller,
++                           std::vector<Row> actions,
++                           std::vector<Row> closed,
++                           std::optional<Row> search,
++                           bool input_is_url) {
++  // The search row's slot is reserved. A URL input has no search row.
++  const bool with_search = search.has_value() && !input_is_url;
++  const size_t limit = with_search ? kMaxRows - 1 : kMaxRows;
++
++  std::vector<Row> out;
++  std::set<std::string> seen;
++
++  if (input_is_url) {
++    for (auto it = controller.begin(); it != controller.end(); ++it) {
++      if (it->kind == RowKind::kUrl) {
++        const std::string key = DedupeKey(*it);
++        if (!key.empty()) {
++          seen.insert(key);
++        }
++        out.push_back(std::move(*it));
++        controller.erase(it);
++        break;
++      }
++    }
++  }
++
++  // Every open tab counts for dedupe, also those cut off by the limit.
++  for (const Row& tab : open_tabs) {
++    const std::string key = DedupeKey(tab);
++    if (!key.empty()) {
++      seen.insert(key);
++    }
++  }
++  for (Row& tab : open_tabs) {
++    if (out.size() >= limit) {
++      break;
++    }
++    out.push_back(std::move(tab));
++  }
++
++  // A closed tab's address is always in history too: its recently closed
++  // row, which brings the tab back with its back and forward list, takes the
++  // history row's place (so it is listed even when the list is full). Once
++  // placed, AppendDeduped() below skips it among the closed rows. Bookmarks
++  // stay.
++  for (Row& row : controller) {
++    if (row.kind != RowKind::kHistory) {
++      continue;
++    }
++    const std::string key = DedupeKey(row);
++    for (const Row& closed_row : closed) {
++      if (!key.empty() && DedupeKey(closed_row) == key) {
++        row = closed_row;
++        break;
++      }
++    }
++  }
++
++  AppendDeduped(controller, seen, limit, out);
++  AppendDeduped(actions, seen, limit, out);
++  AppendDeduped(closed, seen, limit, out);
++
++  if (with_search) {
++    out.push_back(std::move(*search));
++  }
++  return out;
++}
++
++}  // namespace browserlt::command_bar
+--- /dev/null
++++ b/chrome/browser/browserlt/command_bar/command_bar_rows.h
+@@ -0,0 +1,72 @@
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this
++// file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++#ifndef CHROME_BROWSER_BROWSERLT_COMMAND_BAR_COMMAND_BAR_ROWS_H_
++#define CHROME_BROWSER_BROWSERLT_COMMAND_BAR_COMMAND_BAR_ROWS_H_
++
++#include <stddef.h>
++
++#include <optional>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include "url/gurl.h"
++
++namespace browserlt::command_bar {
++
++enum class RowKind {
++  kOpenTab,
++  kBookmark,
++  kHistory,
++  kRecentlyClosed,
++  kAction,
++  kSearch,
++  kUrl
++};
++
++struct Row {
++  RowKind kind = RowKind::kAction;
++  std::u16string title;   // shown text
++  std::u16string detail;  // shown on the right ("Switch to tab", ...)
++  GURL url;               // empty for actions
++  int space_id = 0;       // kOpenTab: Space of the tab, 0 = none
++  int tab_handle = 0;     // kOpenTab: tabs::TabHandle raw value, 0 = none
++  int restore_id = 0;     // kRecentlyClosed: SessionID raw value
++  std::string action_id;  // kAction: id of the action
++  int relevance = 0;      // kHistory/kBookmark/kUrl: from the controller
++};
++
++inline constexpr size_t kMaxRows = 8;
++
++// Trims whitespace and lower-cases.
++std::u16string Normalize(std::u16string_view text);
++
++// True when every word of `normalized_query` is a prefix of a word in the
++// row's title or URL spec. Words are runs of letters and digits. An empty
++// query matches everything.
++bool Matches(std::u16string_view normalized_query, const Row& row);
++
++// The bar with nothing typed: open tabs first, then recent rows whose URL is
++// not already an open tab. At most kMaxRows.
++std::vector<Row> EmptyBarRows(std::vector<Row> open_tabs,
++                              std::vector<Row> recent);
++
++// The bar with text typed. Order: (if `input_is_url`) the first kUrl row of
++// `controller`, open tabs, the other controller rows, actions, recently
++// closed, then the search row. The search row's slot is reserved inside
++// kMaxRows. Rows whose URL (without fragment) is already listed are dropped;
++// rows with an empty URL (actions) are never dropped. A history row whose URL
++// is that of a recently closed row is replaced by the closed row, in place.
++// With `input_is_url` there is no search row.
++std::vector<Row> TypedRows(std::vector<Row> open_tabs,
++                           std::vector<Row> controller,
++                           std::vector<Row> actions,
++                           std::vector<Row> closed,
++                           std::optional<Row> search,
++                           bool input_is_url);
++
++}  // namespace browserlt::command_bar
++
++#endif  // CHROME_BROWSER_BROWSERLT_COMMAND_BAR_COMMAND_BAR_ROWS_H_
+--- /dev/null
++++ b/chrome/browser/browserlt/command_bar/command_bar_rows_unittest.cc
+@@ -0,0 +1,289 @@
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this
++// file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++// Hosted by //chrome/services/reading_mode_metrics:reading_mode_metrics_unittests.
++// Build and run:
++//   ninja -C out/Default reading_mode_metrics_unittests
++//   out/Default/reading_mode_metrics_unittests --gtest_filter='CommandBarRowsTest.*'
++
++#include "chrome/browser/browserlt/command_bar/command_bar_rows.h"
++
++#include <optional>
++#include <string>
++#include <vector>
++
++#include "base/strings/utf_string_conversions.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "url/gurl.h"
++
++namespace browserlt::command_bar {
++namespace {
++
++Row MakeRow(RowKind kind, const std::string& title, const std::string& url) {
++  Row row;
++  row.kind = kind;
++  row.title = base::UTF8ToUTF16(title);
++  row.url = GURL(url);
++  return row;
++}
++
++Row Tab(const std::string& title, const std::string& url) {
++  return MakeRow(RowKind::kOpenTab, title, url);
++}
++
++Row Controller(const std::string& title, const std::string& url) {
++  return MakeRow(RowKind::kHistory, title, url);
++}
++
++Row Closed(const std::string& title, const std::string& url) {
++  return MakeRow(RowKind::kRecentlyClosed, title, url);
++}
++
++Row Action(const std::string& id) {
++  Row row = MakeRow(RowKind::kAction, id, std::string());
++  row.action_id = id;
++  return row;
++}
++
++Row Search(const std::string& query) {
++  return MakeRow(RowKind::kSearch, query, "https://search.example/?q=" + query);
++}
++
++std::vector<std::string> Titles(const std::vector<Row>& rows) {
++  std::vector<std::string> titles;
++  for (const Row& row : rows) {
++    titles.push_back(base::UTF16ToUTF8(row.title));
++  }
++  return titles;
++}
++
++TEST(CommandBarRowsTest, NormalizeTrimsAndLowers) {
++  EXPECT_EQ(u"github", Normalize(u"  GitHub "));
++  EXPECT_TRUE(Normalize(u" \t ").empty());
++}
++
++TEST(CommandBarRowsTest, MatchesWordPrefixes) {
++  Row row = Tab("GitHub – BrowserLT", "https://example.com/");
++  EXPECT_TRUE(Matches(u"git", row));
++  EXPECT_TRUE(Matches(u"brow git", row));
++  EXPECT_TRUE(Matches(u"browserlt", row));
++  EXPECT_FALSE(Matches(u"hub", row));
++  EXPECT_FALSE(Matches(u"gitx", row));
++}
++
++// The en dash has no spaces around it: only a word split on the dash itself
++// lets "browserlt" match.
++TEST(CommandBarRowsTest, MatchesSplitsWordsOnPunctuation) {
++  Row row = Tab("GitHub\u2013BrowserLT", "https://example.com/");
++  EXPECT_TRUE(Matches(u"browserlt", row));
++  EXPECT_TRUE(Matches(u"github", row));
++  EXPECT_FALSE(Matches(u"hubbrowserlt", row));
++}
++
++TEST(CommandBarRowsTest, MatchesUrlWordsAndEmptyQuery) {
++  Row row = Tab("Docs", "https://developer.example.com/guide");
++  EXPECT_TRUE(Matches(u"", row));
++  EXPECT_TRUE(Matches(u"devel guide", row));
++  EXPECT_FALSE(Matches(u"docs missing", row));
++}
++
++TEST(CommandBarRowsTest, EmptyBarTabsThenRecentNoDuplicates) {
++  std::vector<Row> tabs = {Tab("t1", "https://a.example/"),
++                           Tab("t2", "https://b.example/"),
++                           Tab("t3", "https://c.example/")};
++  std::vector<Row> recent = {
++      Controller("r1", "https://r1.example/"),
++      Controller("r2", "https://a.example/"),  // same as tab t1
++      Controller("r3", "https://r3.example/"),
++      Controller("r4", "https://b.example/#frag"),  // same as tab t2
++      Controller("r5", "https://r5.example/"),
++      Controller("r6", "https://r6.example/"),
++      Controller("r7", "https://r7.example/"),
++  };
++  std::vector<Row> rows = EmptyBarRows(tabs, recent);
++  EXPECT_EQ((std::vector<std::string>{"t1", "t2", "t3", "r1", "r3", "r5", "r6",
++                                      "r7"}),
++            Titles(rows));
++}
++
++TEST(CommandBarRowsTest, EmptyBarCapsAtEight) {
++  std::vector<Row> tabs;
++  for (int i = 0; i < 10; ++i) {
++    tabs.push_back(Tab("t" + std::to_string(i),
++                       "https://t" + std::to_string(i) + ".example/"));
++  }
++  EXPECT_EQ(8u, EmptyBarRows(tabs, {}).size());
++}
++
++TEST(CommandBarRowsTest, TypedOrder) {
++  std::vector<Row> rows = TypedRows(
++      {Tab("tab", "https://tab.example/")},
++      {Controller("c1", "https://c1.example/"),
++       Controller("c2", "https://c2.example/")},
++      {Action("act")}, {Closed("closed", "https://closed.example/")},
++      Search("q"), /*input_is_url=*/false);
++  EXPECT_EQ((std::vector<std::string>{"tab", "c1", "c2", "act", "closed", "q"}),
++            Titles(rows));
++  EXPECT_EQ(RowKind::kSearch, rows.back().kind);
++}
++
++TEST(CommandBarRowsTest, TypedUrlFirst) {
++  Row url_row = MakeRow(RowKind::kUrl, "typed", "https://typed.example/");
++  std::vector<Row> rows = TypedRows(
++      {Tab("tab", "https://tab.example/")},
++      {Controller("c1", "https://c1.example/"), url_row,
++       Controller("c2", "https://c2.example/")},
++      {Action("act")}, {}, Search("q"), /*input_is_url=*/true);
++  ASSERT_FALSE(rows.empty());
++  EXPECT_EQ(RowKind::kUrl, rows.front().kind);
++  EXPECT_EQ((std::vector<std::string>{"typed", "tab", "c1", "c2", "act"}),
++            Titles(rows));
++  for (const Row& row : rows) {
++    EXPECT_NE(RowKind::kSearch, row.kind);
++  }
++}
++
++// A kUrl row ("go to this address") and an open tab on the same address are
++// different outcomes, so both stay: the URL row first, the tab second.
++TEST(CommandBarRowsTest, TypedKeepsUrlRowAndTabWithSameUrl) {
++  Row url_row = MakeRow(RowKind::kUrl, "typed", "https://same.example/");
++  std::vector<Row> rows =
++      TypedRows({Tab("tab", "https://same.example/")}, {url_row}, {}, {},
++                std::nullopt, /*input_is_url=*/true);
++  ASSERT_EQ(2u, rows.size());
++  EXPECT_EQ(RowKind::kUrl, rows[0].kind);
++  EXPECT_EQ(RowKind::kOpenTab, rows[1].kind);
++}
++
++// Tabs past the cap are not shown, and neither is a lower row that repeats
++// one of them.
++TEST(CommandBarRowsTest, TabBeyondCapStillDedupesLowerRow) {
++  std::vector<Row> tabs;
++  for (int i = 0; i < 10; ++i) {
++    tabs.push_back(Tab("t" + std::to_string(i),
++                       "https://t" + std::to_string(i) + ".example/"));
++  }
++  std::vector<Row> typed = TypedRows(
++      tabs, {Controller("dup", "https://t9.example/")}, {}, {}, std::nullopt,
++      /*input_is_url=*/false);
++  ASSERT_EQ(kMaxRows, typed.size());
++  for (const Row& row : typed) {
++    EXPECT_EQ(RowKind::kOpenTab, row.kind);
++  }
++  std::vector<Row> empty_bar =
++      EmptyBarRows(tabs, {Controller("dup", "https://t9.example/")});
++  ASSERT_EQ(kMaxRows, empty_bar.size());
++  for (const Row& row : empty_bar) {
++    EXPECT_EQ(RowKind::kOpenTab, row.kind);
++  }
++}
++
++TEST(CommandBarRowsTest, TypedDropsDuplicatesOfOpenTabs) {
++  std::vector<Row> rows = TypedRows(
++      {Tab("tab", "https://tab.example/page")},
++      {Controller("dup-controller", "https://tab.example/page#section"),
++       Controller("other", "https://other.example/")},
++      {}, {Closed("dup-closed", "https://tab.example/page")}, std::nullopt,
++      /*input_is_url=*/false);
++  EXPECT_EQ((std::vector<std::string>{"tab", "other"}), Titles(rows));
++}
++
++// A closed tab's address is always in history too. The recently closed row
++// (which brings the tab back with its own back and forward list) wins over
++// the history row for the same address and takes that row's place.
++TEST(CommandBarRowsTest, TypedClosedTabBeatsHistoryRowWithSameUrl) {
++  std::vector<Row> rows = TypedRows(
++      {}, {Controller("history", "https://closed.example/page#top"),
++           Controller("other", "https://other.example/")},
++      {Action("act")}, {Closed("closed", "https://closed.example/page")},
++      Search("q"), /*input_is_url=*/false);
++  EXPECT_EQ((std::vector<std::string>{"closed", "other", "act", "q"}),
++            Titles(rows));
++}
++
++// With the list full of controller rows the closed tab is still listed: its
++// row takes the place of the history row for the same address, exactly once.
++TEST(CommandBarRowsTest, TypedClosedTabTakesHistoryRowSlotWhenFull) {
++  std::vector<Row> controller;
++  for (int i = 0; i < 10; ++i) {
++    controller.push_back(Controller("c" + std::to_string(i),
++                                    "https://c" + std::to_string(i) +
++                                        ".example/"));
++  }
++  controller[3] = Controller("history", "https://closed.example/");
++  std::vector<Row> rows = TypedRows(
++      {}, controller, {}, {Closed("closed", "https://closed.example/")},
++      Search("q"), /*input_is_url=*/false);
++  ASSERT_EQ(kMaxRows, rows.size());
++  int closed_count = 0;
++  for (const Row& row : rows) {
++    if (row.url == GURL("https://closed.example/")) {
++      ++closed_count;
++      EXPECT_EQ(RowKind::kRecentlyClosed, row.kind);
++    }
++  }
++  EXPECT_EQ(1, closed_count);
++  EXPECT_EQ("closed", base::UTF16ToUTF8(rows[3].title));
++  EXPECT_EQ(RowKind::kSearch, rows.back().kind);
++}
++
++// A bookmark is something the user kept on purpose: it stays, and a closed
++// tab on the same address is not listed again.
++TEST(CommandBarRowsTest, TypedBookmarkBeatsClosedTabWithSameUrl) {
++  std::vector<Row> rows = TypedRows(
++      {}, {MakeRow(RowKind::kBookmark, "bookmark", "https://closed.example/")},
++      {}, {Closed("closed", "https://closed.example/")}, std::nullopt,
++      /*input_is_url=*/false);
++  EXPECT_EQ((std::vector<std::string>{"bookmark"}), Titles(rows));
++}
++
++TEST(CommandBarRowsTest, TypedNeverDedupesActions) {
++  std::vector<Row> rows =
++      TypedRows({}, {}, {Action("a"), Action("b")}, {}, std::nullopt, false);
++  EXPECT_EQ((std::vector<std::string>{"a", "b"}), Titles(rows));
++}
++
++TEST(CommandBarRowsTest, TypedKeepsSearchRowWhenFull) {
++  std::vector<Row> tabs;
++  for (int i = 0; i < 6; ++i) {
++    tabs.push_back(Tab("t" + std::to_string(i),
++                       "https://t" + std::to_string(i) + ".example/"));
++  }
++  std::vector<Row> controller;
++  for (int i = 0; i < 6; ++i) {
++    controller.push_back(Controller("c" + std::to_string(i),
++                                    "https://c" + std::to_string(i) +
++                                        ".example/"));
++  }
++  std::vector<Row> rows = TypedRows(tabs, controller, {}, {}, Search("q"),
++                                    /*input_is_url=*/false);
++  ASSERT_EQ(kMaxRows, rows.size());
++  EXPECT_EQ(RowKind::kSearch, rows.back().kind);
++  EXPECT_EQ(RowKind::kHistory, rows[kMaxRows - 2].kind);
++}
++
++TEST(CommandBarRowsTest, TypedNoSearchRowWhenNone) {
++  std::vector<Row> rows =
++      TypedRows({Tab("tab", "https://tab.example/")},
++                {Controller("c1", "https://c1.example/")}, {}, {}, std::nullopt,
++                /*input_is_url=*/false);
++  for (const Row& row : rows) {
++    EXPECT_NE(RowKind::kSearch, row.kind);
++  }
++  EXPECT_EQ(2u, rows.size());
++}
++
++TEST(CommandBarRowsTest, TypedCapsAtEightWithoutSearch) {
++  std::vector<Row> controller;
++  for (int i = 0; i < 12; ++i) {
++    controller.push_back(Controller("c" + std::to_string(i),
++                                    "https://c" + std::to_string(i) +
++                                        ".example/"));
++  }
++  EXPECT_EQ(kMaxRows,
++            TypedRows({}, controller, {}, {}, std::nullopt, false).size());
++}
++
++}  // namespace
++}  // namespace browserlt::command_bar
+--- /dev/null
++++ b/chrome/browser/browserlt/command_bar/command_bar_sources.cc
+@@ -0,0 +1,320 @@
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this
++// file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++#include "chrome/browser/browserlt/command_bar/command_bar_sources.h"
++
++#include <algorithm>
++#include <map>
++#include <string>
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "base/functional/callback.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/task/cancelable_task_tracker.h"
++#include "base/task/sequenced_task_runner.h"
++#include "base/time/time.h"
++#include "chrome/browser/browserlt/spaces/space_service.h"
++#include "chrome/browser/browserlt/spaces/space_service_factory.h"
++#include "chrome/browser/history/history_service_factory.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/search_engines/template_url_service_factory.h"
++#include "chrome/browser/sessions/tab_restore_service_factory.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface_iterator.h"
++#include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "chrome/grit/generated_resources.h"
++#include "components/history/core/browser/history_service.h"
++#include "components/history/core/browser/history_types.h"
++#include "components/keyed_service/core/service_access_type.h"
++#include "components/search_engines/search_terms_data.h"
++#include "components/search_engines/template_url.h"
++#include "components/search_engines/template_url_service.h"
++#include "components/sessions/core/serialized_navigation_entry.h"
++#include "components/sessions/core/tab_restore_service.h"
++#include "components/sessions/core/tab_restore_types.h"
++#include "components/tabs/public/tab_interface.h"
++#include "third_party/search_engines_data/resources/definitions/prepopulated_engines.h"
++#include "ui/base/l10n/l10n_util.h"
++#include "url/gurl.h"
++
++namespace browserlt::command_bar {
++
++namespace {
++
++constexpr size_t kMaxRecentlyClosed = 3;
++constexpr int kMaxHistoryQueryResults = 16;
++
++// The title to show for a page: its title, or else its address.
++std::u16string TitleOrUrl(const std::u16string& title, const GURL& url) {
++  return title.empty() ? base::UTF8ToUTF16(url.spec()) : title;
++}
++
++// The tab strip windows whose tabs the bar lists for `window`.
++std::vector<BrowserWindowInterface*> WindowsToList(
++    BrowserWindowInterface* window,
++    bool query_is_empty) {
++  Profile* const profile = window->GetProfile();
++  std::vector<BrowserWindowInterface*> windows;
++  if (query_is_empty || profile->IsOffTheRecord()) {
++    // The empty bar is about this window; an incognito window never lists
++    // the tabs of other windows.
++    windows.push_back(window);
++    return windows;
++  }
++  ForEachCurrentBrowserWindowInterfaceOrderedByActivation(
++      [&](BrowserWindowInterface* other) {
++        if (other->GetProfile() == profile &&
++            other->GetType() == BrowserWindowInterface::TYPE_NORMAL &&
++            !other->IsDeleteScheduled()) {
++          windows.push_back(other);
++        }
++        return true;
++      });
++  return windows;
++}
++
++Row ActionRow(std::string id, std::u16string title) {
++  Row row;
++  row.kind = RowKind::kAction;
++  row.title = std::move(title);
++  row.detail = l10n_util::GetStringUTF16(IDS_LT_COMMAND_BAR_ACTION);
++  row.action_id = std::move(id);
++  return row;
++}
++
++void OnHistoryQueried(base::OnceCallback<void(std::vector<Row>)> done,
++                      history::QueryResults results) {
++  std::vector<Row> rows;
++  for (const history::URLResult& result : results) {
++    if (!result.url().is_valid()) {
++      continue;
++    }
++    Row row;
++    row.kind = RowKind::kHistory;
++    row.title = TitleOrUrl(result.title(), result.url());
++    row.detail = l10n_util::GetStringUTF16(IDS_LT_COMMAND_BAR_HISTORY);
++    row.url = result.url();
++    rows.push_back(std::move(row));
++  }
++  std::move(done).Run(std::move(rows));
++}
++
++// ungoogled-chromium replaces the built-in "google" engine with "No Search"
++// (search URL "http://{searchTerms}"): it turns the typed words into an
++// address, so Enter would look the words up as a host name. That is no
++// search engine. Recognised by the built-in entry's id and search URL, both
++// from the generated engine data, so a real engine with that id (a build
++// without that patch) is not affected.
++bool IsNoSearchEngine(const TemplateURL& engine) {
++  return engine.prepopulate_id() == TemplateURLPrepopulateData::google.id &&
++         engine.url() == TemplateURLPrepopulateData::google.search_url;
++}
++
++}  // namespace
++
++std::vector<Row> OpenTabRows(BrowserWindowInterface* window,
++                             std::u16string_view query) {
++  std::vector<Row> rows;
++  if (!window || window->IsDeleteScheduled()) {
++    return rows;
++  }
++  SpaceService* const spaces =
++      SpaceServiceFactory::GetForProfile(window->GetProfile());
++
++  // The Space of each tab that sits in one (only the window that shows Spaces
++  // has any). Pinned tabs sit outside the groups; they belong to the Space
++  // that is shown.
++  std::map<const tabs::TabInterface*, SpaceId> space_of_tab;
++  if (spaces) {
++    for (const Space& space : spaces->GetSpaces()) {
++      for (const tabs::TabInterface* tab : spaces->GetTabs(space.id)) {
++        space_of_tab[tab] = space.id;
++      }
++    }
++  }
++
++  struct Entry {
++    Row row;
++    base::Time last_active;
++  };
++  std::vector<Entry> entries;
++  for (BrowserWindowInterface* const other :
++       WindowsToList(window, query.empty())) {
++    const bool shows_spaces = spaces && spaces->ShowsSpaces(other);
++    const SpaceId active_space =
++        shows_spaces ? spaces->GetActiveSpace(other) : 0;
++    const TabStripModel* const tab_strip = other->GetTabStripModel();
++    for (int i = 0; i < tab_strip->count(); ++i) {
++      tabs::TabInterface* const tab = tab_strip->GetTabAtIndex(i);
++      const auto it = space_of_tab.find(tab);
++      const SpaceId space_id = it != space_of_tab.end() ? it->second
++                               : (shows_spaces && tab->IsPinned())
++                                   ? active_space
++                                   : 0;
++      // The empty bar lists the shown Space only.
++      if (query.empty() && shows_spaces && space_id != active_space) {
++        continue;
++      }
++      Row row;
++      row.kind = RowKind::kOpenTab;
++      row.url = tab->GetURL();
++      if (row.url.is_empty()) {
++        continue;
++      }
++      row.title = TitleOrUrl(tab->GetTitle(), row.url);
++      row.detail = l10n_util::GetStringUTF16(IDS_LT_COMMAND_BAR_SWITCH_TO_TAB);
++      row.space_id = space_id;
++      row.tab_handle = tab->GetHandle().raw_value();
++      if (!Matches(query, row)) {
++        continue;
++      }
++      entries.push_back({std::move(row), tab->GetLastActiveTime()});
++    }
++  }
++  std::stable_sort(entries.begin(), entries.end(),
++                   [](const Entry& a, const Entry& b) {
++                     return a.last_active > b.last_active;
++                   });
++  for (Entry& entry : entries) {
++    rows.push_back(std::move(entry.row));
++  }
++  return rows;
++}
++
++std::vector<Row> RecentlyClosedRows(Profile* profile,
++                                    std::u16string_view query) {
++  std::vector<Row> rows;
++  if (!profile || profile->IsOffTheRecord()) {
++    return rows;
++  }
++  sessions::TabRestoreService* const service =
++      TabRestoreServiceFactory::GetForProfile(profile);
++  if (!service) {
++    return rows;
++  }
++  for (const auto& entry : service->entries()) {
++    if (rows.size() >= kMaxRecentlyClosed) {
++      break;
++    }
++    if (entry->type != sessions::tab_restore::TAB) {
++      continue;
++    }
++    const auto& tab = static_cast<const sessions::tab_restore::Tab&>(*entry);
++    if (tab.navigations.empty()) {
++      continue;
++    }
++    const sessions::SerializedNavigationEntry& navigation =
++        tab.navigations[tab.normalized_navigation_index()];
++    Row row;
++    row.kind = RowKind::kRecentlyClosed;
++    row.url = navigation.virtual_url();
++    if (!row.url.is_valid()) {
++      continue;
++    }
++    row.title = TitleOrUrl(navigation.title(), row.url);
++    row.detail = l10n_util::GetStringUTF16(IDS_LT_COMMAND_BAR_RECENTLY_CLOSED);
++    row.restore_id = entry->id.id();
++    if (Matches(query, row)) {
++      rows.push_back(std::move(row));
++    }
++  }
++  return rows;
++}
++
++void RecentHistoryRows(Profile* profile,
++                       base::OnceCallback<void(std::vector<Row>)> done,
++                       base::CancelableTaskTracker* tracker) {
++  history::HistoryService* const history =
++      profile && !profile->IsOffTheRecord()
++          ? HistoryServiceFactory::GetForProfile(
++                profile, ServiceAccessType::EXPLICIT_ACCESS)
++          : nullptr;
++  if (!history) {
++    // Still answer later, so the caller sees one behaviour.
++    tracker->PostTask(
++        base::SequencedTaskRunner::GetCurrentDefault().get(), FROM_HERE,
++        base::BindOnce(std::move(done), std::vector<Row>()));
++    return;
++  }
++  history::QueryOptions options;
++  options.max_count = kMaxHistoryQueryResults;
++  options.duplicate_policy = history::QueryOptions::REMOVE_ALL_DUPLICATES;
++  history->QueryHistory(
++      std::u16string(), options,
++      base::BindOnce(&OnHistoryQueried, std::move(done)), tracker);
++}
++
++std::optional<Row> SearchRow(Profile* profile, const std::u16string& text) {
++  TemplateURLService* const service =
++      profile ? TemplateURLServiceFactory::GetForProfile(profile) : nullptr;
++  const TemplateURL* const engine =
++      service ? service->GetDefaultSearchProvider() : nullptr;
++  if (!engine || IsNoSearchEngine(*engine) ||
++      !engine->url_ref().SupportsReplacement(service->search_terms_data())) {
++    return std::nullopt;
++  }
++  const GURL url(engine->url_ref().ReplaceSearchTerms(
++      TemplateURLRef::SearchTermsArgs(text), service->search_terms_data()));
++  if (!url.is_valid()) {
++    return std::nullopt;
++  }
++  Row row;
++  row.kind = RowKind::kSearch;
++  row.title = l10n_util::GetStringFUTF16(IDS_LT_COMMAND_BAR_SEARCH, text);
++  row.url = url;
++  return row;
++}
++
++std::vector<Row> ActionRows(BrowserWindowInterface* window,
++                            std::u16string_view query) {
++  std::vector<Row> rows;
++  if (!window) {
++    return rows;
++  }
++  std::vector<Row> all;
++  SpaceService* const spaces =
++      SpaceServiceFactory::GetForProfile(window->GetProfile());
++  if (spaces &&
++      (spaces->ShowsSpaces(window) || spaces->CanShowSpaces(window))) {
++    all.push_back(ActionRow("new-space",
++                            l10n_util::GetStringUTF16(
++                                IDS_LT_COMMAND_BAR_NEW_SPACE)));
++    const SpaceId active = spaces->GetActiveSpace(window);
++    for (const Space& space : spaces->GetSpaces()) {
++      if (space.id != active) {
++        all.push_back(ActionRow(
++            "space:" + base::NumberToString(space.id),
++            l10n_util::GetStringFUTF16(IDS_LT_COMMAND_BAR_SWITCH_SPACE,
++                                       space.name)));
++      }
++    }
++  }
++  if (const tabs::TabInterface* const tab = window->GetActiveTabInterface()) {
++    all.push_back(ActionRow(
++        "copy-url", l10n_util::GetStringUTF16(IDS_LT_COMMAND_BAR_COPY_URL)));
++    all.push_back(tab->IsPinned()
++                      ? ActionRow("unpin-tab",
++                                  l10n_util::GetStringUTF16(
++                                      IDS_LT_COMMAND_BAR_UNPIN_TAB))
++                      : ActionRow("pin-tab",
++                                  l10n_util::GetStringUTF16(
++                                      IDS_LT_COMMAND_BAR_PIN_TAB)));
++  }
++  all.push_back(ActionRow("toggle-sidebar",
++                          l10n_util::GetStringUTF16(
++                              IDS_LT_COMMAND_BAR_TOGGLE_SIDEBAR)));
++  all.push_back(ActionRow("clear-history",
++                          l10n_util::GetStringUTF16(
++                              IDS_LT_COMMAND_BAR_CLEAR_HISTORY)));
++  for (Row& row : all) {
++    if (Matches(query, row)) {
++      rows.push_back(std::move(row));
++    }
++  }
++  return rows;
++}
++
++}  // namespace browserlt::command_bar
+--- /dev/null
++++ b/chrome/browser/browserlt/command_bar/command_bar_sources.h
+@@ -0,0 +1,65 @@
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this
++// file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++#ifndef CHROME_BROWSER_BROWSERLT_COMMAND_BAR_COMMAND_BAR_SOURCES_H_
++#define CHROME_BROWSER_BROWSERLT_COMMAND_BAR_COMMAND_BAR_SOURCES_H_
++
++#include <optional>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include "base/functional/callback_forward.h"
++#include "chrome/browser/browserlt/command_bar/command_bar_rows.h"
++
++class BrowserWindowInterface;
++class Profile;
++
++namespace base {
++class CancelableTaskTracker;
++}
++
++// What the command bar reads from the browser's own state, turned into Rows.
++// Nothing here touches the network: the search row only builds a URL, and the
++// history and recently closed rows come from local databases and memory.
++// Every `query` is already normalized (Normalize() in command_bar_rows.h).
++namespace browserlt::command_bar {
++
++// Open tabs of the profile of `window`, in every normal window. With `query`
++// empty: only the tabs of `window`'s active Space (all of the window's tabs
++// when it shows no Spaces), most recently active first. Otherwise: every tab
++// that Matches(), most recently active first. In an off-the-record window
++// only that window's tabs are listed, never those of other windows.
++std::vector<Row> OpenTabRows(BrowserWindowInterface* window,
++                             std::u16string_view query);
++
++// Up to 3 tabs from TabRestoreService that Matches(), most recently closed
++// first. Empty for an off-the-record profile.
++std::vector<Row> RecentlyClosedRows(Profile* profile,
++                                    std::u16string_view query);
++
++// Last-visited pages, newest first, from the local history database only:
++// up to 16 rows, so that EmptyBarRows() can drop the ones that are open tabs
++// and still fill the bar. Empty for an off-the-record profile. `done` always
++// runs, later on the calling sequence (never from inside this call), and not
++// at all once `tracker` is destroyed.
++void RecentHistoryRows(Profile* profile,
++                       base::OnceCallback<void(std::vector<Row>)> done,
++                       base::CancelableTaskTracker* tracker);
++
++// The default search engine's results page for `text`, or nullopt when there
++// is no default search engine or it gives no valid URL. Never contacts the
++// engine, and never uses its suggestion URL.
++std::optional<Row> SearchRow(Profile* profile, const std::u16string& text);
++
++// Action rows that Matches(): "new-space", "space:<id>" (one per Space other
++// than the shown one), "copy-url", "pin-tab" or "unpin-tab", "toggle-sidebar",
++// "clear-history", in that order. No Space rows when Spaces cannot be shown in
++// `window` (incognito, Spaces switched off, or another window shows them).
++std::vector<Row> ActionRows(BrowserWindowInterface* window,
++                            std::u16string_view query);
++
++}  // namespace browserlt::command_bar
++
++#endif  // CHROME_BROWSER_BROWSERLT_COMMAND_BAR_COMMAND_BAR_SOURCES_H_
+--- /dev/null
++++ b/chrome/browser/browserlt/command_bar/command_bar_view.cc
+@@ -0,0 +1,621 @@
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this
++// file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++#include "chrome/browser/browserlt/command_bar/command_bar_view.h"
++
++#include <algorithm>
++#include <utility>
++
++#include "base/feature_list.h"
++#include "base/functional/bind.h"
++#include "base/location.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/task/sequenced_task_runner.h"
++#include "chrome/app/chrome_command_ids.h"
++#include "chrome/browser/browserlt/command_bar/command_bar_features.h"
++#include "chrome/browser/browserlt/sidebar/space_switcher_view.h"
++#include "chrome/browser/browserlt/sidebar_style.h"
++#include "chrome/browser/favicon/favicon_service_factory.h"
++#include "chrome/browser/favicon/favicon_utils.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/browser_commands.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/views/frame/browser_view.h"
++#include "chrome/grit/generated_resources.h"
++#include "components/favicon/content/content_favicon_driver.h"
++#include "components/favicon/core/favicon_service.h"
++#include "components/favicon_base/favicon_types.h"
++#include "components/keyed_service/core/service_access_type.h"
++#include "components/tabs/public/tab_interface.h"
++#include "components/vector_icons/vector_icons.h"
++#include "content/public/browser/web_contents.h"
++#include "ui/accessibility/ax_enums.mojom.h"
++#include "ui/base/l10n/l10n_util.h"
++#include "ui/base/metadata/metadata_impl_macros.h"
++#include "ui/color/color_id.h"
++#include "ui/events/event.h"
++#include "ui/gfx/geometry/insets.h"
++#include "ui/gfx/geometry/rounded_corners_f.h"
++#include "ui/gfx/geometry/size.h"
++#include "ui/gfx/text_constants.h"
++#include "ui/views/accessibility/view_accessibility.h"
++#include "ui/views/background.h"
++#include "ui/views/border.h"
++#include "ui/views/controls/button/button.h"
++#include "ui/views/controls/image_view.h"
++#include "ui/views/controls/label.h"
++#include "ui/views/controls/textfield/textfield.h"
++#include "ui/views/layout/box_layout.h"
++#include "ui/views/style/typography.h"
++
++namespace browserlt::command_bar {
++
++namespace {
++
++// About 600 px wide, at most kMaxRows rows, centred near the top of the page.
++constexpr int kBarWidth = 600;
++// Room kept free on either side when the page area is narrower than the bar.
++constexpr int kSideMargin = 16;
++// Distance from the top of the page area.
++constexpr int kTopOffset = 64;
++constexpr int kPadding = 8;
++constexpr int kFieldHeight = 36;
++constexpr int kListSpacing = 6;
++constexpr int kRowHeight = kSidebarTabHeight;
++constexpr int kRowPadding = 10;
++constexpr int kIconSize = 16;
++constexpr int kIconSpacing = 10;
++// The selected row: the Space colour at this alpha (0-255).
++constexpr int kSelectedAlpha = 0x40;
++
++// The text field. Tab moves through the rows instead of the focus.
++class CommandBarTextfield : public views::Textfield {
++  METADATA_HEADER(CommandBarTextfield, views::Textfield)
++
++ public:
++  CommandBarTextfield() = default;
++  CommandBarTextfield(const CommandBarTextfield&) = delete;
++  CommandBarTextfield& operator=(const CommandBarTextfield&) = delete;
++  ~CommandBarTextfield() override = default;
++
++  // views::Textfield:
++  bool SkipDefaultKeyEventProcessing(const ui::KeyEvent& event) override {
++    return event.key_code() == ui::VKEY_TAB ||
++           views::Textfield::SkipDefaultKeyEventProcessing(event);
++  }
++};
++
++BEGIN_METADATA(CommandBarTextfield)
++END_METADATA
++
++bool SameRows(const std::vector<Row>& a, const std::vector<Row>& b) {
++  return std::ranges::equal(a, b, [](const Row& x, const Row& y) {
++    return x.kind == y.kind && x.title == y.title && x.detail == y.detail &&
++           x.url == y.url && x.space_id == y.space_id &&
++           x.tab_handle == y.tab_handle && x.restore_id == y.restore_id &&
++           x.action_id == y.action_id;
++  });
++}
++
++}  // namespace
++
++// One row: icon, title, and the detail on the right, dimmed. A click selects
++// and runs it.
++class CommandBarView::RowView : public views::Button {
++  METADATA_HEADER(RowView, views::Button)
++
++ public:
++  RowView(const Row& row, ui::ImageModel icon, PressedCallback callback)
++      : Button(std::move(callback)) {
++    auto* layout = SetLayoutManager(std::make_unique<views::BoxLayout>(
++        views::BoxLayout::Orientation::kHorizontal,
++        gfx::Insets::VH(0, kRowPadding), kIconSpacing));
++    layout->set_cross_axis_alignment(
++        views::BoxLayout::CrossAxisAlignment::kCenter);
++
++    icon_ = AddChildView(std::make_unique<views::ImageView>());
++    icon_->SetImageSize(gfx::Size(kIconSize, kIconSize));
++    icon_->SetImage(icon);
++
++    auto* title = AddChildView(std::make_unique<views::Label>(
++        row.title, views::style::CONTEXT_LABEL, views::style::STYLE_PRIMARY));
++    title->SetHorizontalAlignment(gfx::ALIGN_LEFT);
++    title->SetElideBehavior(gfx::ELIDE_TAIL);
++    layout->SetFlexForView(title, 1, /*use_min_size=*/true);
++
++    if (!row.detail.empty()) {
++      auto* detail = AddChildView(std::make_unique<views::Label>(
++          row.detail, views::style::CONTEXT_LABEL,
++          views::style::STYLE_SECONDARY));
++      detail->SetHorizontalAlignment(gfx::ALIGN_RIGHT);
++    }
++
++    SetPreferredSize(gfx::Size(0, kRowHeight));
++    GetViewAccessibility().SetRole(ax::mojom::Role::kListBoxOption);
++    GetViewAccessibility().SetName(
++        row.detail.empty() ? row.title : row.title + u", " + row.detail);
++    // The text field keeps the focus; rows are chosen with the arrow keys.
++    SetFocusBehavior(FocusBehavior::NEVER);
++  }
++  RowView(const RowView&) = delete;
++  RowView& operator=(const RowView&) = delete;
++  ~RowView() override = default;
++
++  void SetIcon(const ui::ImageModel& icon) { icon_->SetImage(icon); }
++
++  void SetSelected(bool selected, SkColor colour) {
++    GetViewAccessibility().SetIsSelected(selected);
++    SetBackground(selected ? views::CreateRoundedRectBackground(
++                                 SkColorSetA(colour, kSelectedAlpha),
++                                 kSidebarTabCornerRadius)
++                           : nullptr);
++  }
++
++ private:
++  raw_ptr<views::ImageView> icon_ = nullptr;
++};
++
++BEGIN_METADATA(CommandBarView, RowView)
++END_METADATA
++
++DEFINE_USER_DATA(CommandBarView);
++
++void ShowCommandBar(BrowserWindowInterface* window, Mode mode) {
++  if (!window) {
++    return;
++  }
++  if (CommandBarView* const bar = GetCommandBar(window)) {
++    bar->Reopen(mode);
++    return;
++  }
++  BrowserView* const browser_view =
++      BrowserView::GetBrowserViewForBrowser(window);
++  if (!browser_view || !browser_view->GetWidget()) {
++    return;
++  }
++
++  auto view = std::make_unique<CommandBarView>(window, mode);
++  CommandBarView* const bar = view.get();
++
++  // The widget owns itself (it goes when its window closes) and, through
++  // its view hierarchy, the bar. A child of the browser window's widget: it
++  // closes with it and stays above it. Frameless, not TYPE_BUBBLE: a bubble
++  // (like TYPE_WINDOW) gets a NonClientView as its root's contents at Init,
++  // and SetContentsView() below would delete that view while the widget
++  // still points at it.
++  views::Widget::InitParams params(
++      views::Widget::InitParams::NATIVE_WIDGET_OWNS_WIDGET,
++      views::Widget::InitParams::TYPE_WINDOW_FRAMELESS);
++  params.parent = browser_view->GetWidget()->GetNativeView();
++  params.activatable = views::Widget::InitParams::Activatable::kYes;
++  params.opacity = views::Widget::InitParams::WindowOpacity::kTranslucent;
++  params.shadow_type = views::Widget::InitParams::ShadowType::kDrop;
++  params.rounded_corners = gfx::RoundedCornersF(kSidebarCornerRadius);
++  params.name = "LtCommandBar";
++  auto* const widget = new views::Widget();
++  widget->Init(std::move(params));
++  widget->SetContentsView(std::move(view));
++  bar->StartText();
++  bar->UpdateBounds();
++  widget->Show();
++  bar->textfield_->RequestFocus();
++}
++
++CommandBarView* GetCommandBar(BrowserWindowInterface* window) {
++  return window ? CommandBarView::Get(window->GetUnownedUserDataHost())
++                : nullptr;
++}
++
++void RunCommandBarCommand(BrowserWindowInterface* window, int command_id) {
++  if (!window) {
++    return;
++  }
++  const bool edit = command_id == IDC_LT_COMMAND_BAR_EDIT;
++  if (!base::FeatureList::IsEnabled(kLtCommandBar)) {
++    chrome::ExecuteCommand(window, edit ? IDC_FOCUS_LOCATION : IDC_NEW_TAB);
++    return;
++  }
++  ShowCommandBar(window, edit ? Mode::kEditCurrent : Mode::kNewTab);
++}
++
++CommandBarView::CommandBarView(BrowserWindowInterface* window, Mode mode)
++    : window_(window),
++      model_(std::make_unique<CommandBarModel>(
++          window,
++          mode,
++          base::BindRepeating(&CommandBarView::OnRowsChanged,
++                              base::Unretained(this)))),
++      user_data_(std::make_unique<ui::ScopedUnownedUserData<CommandBarView>>(
++          window->GetUnownedUserDataHost(),
++          *this)) {
++  SetLayoutManager(std::make_unique<views::BoxLayout>(
++      views::BoxLayout::Orientation::kVertical, gfx::Insets(kPadding),
++      kListSpacing));
++  SetBackground(views::CreateRoundedRectBackground(ui::kColorDialogBackground,
++                                                   kSidebarCornerRadius));
++  GetViewAccessibility().SetRole(ax::mojom::Role::kDialog);
++  GetViewAccessibility().SetName(
++      l10n_util::GetStringUTF16(IDS_LT_COMMAND_BAR_ACCESSIBLE_NAME));
++
++  auto field = std::make_unique<CommandBarTextfield>();
++  field->set_controller(this);
++  field->SetPlaceholderText(
++      l10n_util::GetStringUTF16(IDS_LT_COMMAND_BAR_PLACEHOLDER));
++  field->GetViewAccessibility().SetName(
++      l10n_util::GetStringUTF16(IDS_LT_COMMAND_BAR_PLACEHOLDER));
++  field->SetBorder(views::CreateEmptyBorder(gfx::Insets::VH(0, kRowPadding)));
++  field->SetBackgroundEnabled(false);
++  field->SetPreferredSize(gfx::Size(0, kFieldHeight));
++  textfield_ = AddChildView(std::move(field));
++
++  list_ = AddChildView(std::make_unique<views::View>());
++  list_->SetLayoutManager(std::make_unique<views::BoxLayout>(
++      views::BoxLayout::Orientation::kVertical));
++  list_->GetViewAccessibility().SetRole(ax::mojom::Role::kListBox);
++  list_->SetVisible(false);
++}
++
++CommandBarView::~CommandBarView() {
++  // Before the model: a running Choose() is long finished, and the rows
++  // callback must not reach a half-destroyed view.
++  weak_factory_.InvalidateWeakPtrs();
++  widget_observations_.RemoveAllObservations();
++  user_data_.reset();
++  model_.reset();
++}
++
++void CommandBarView::SetTextForTesting(const std::u16string& text) {
++  if (!model_) {
++    return;
++  }
++  textfield_->SetText(text);
++  model_->SetText(text);
++}
++
++bool CommandBarView::PressForTesting(ui::KeyboardCode key) {
++  if (key == ui::VKEY_RETURN) {
++    return Choose();
++  }
++  return HandleKey(key, /*shift=*/false);
++}
++
++std::u16string CommandBarView::GetTextForTesting() const {
++  return std::u16string(textfield_->GetText());
++}
++
++const CommandBarModel& CommandBarView::model() const {
++  CHECK(model_);
++  return *model_;
++}
++
++void CommandBarView::ContentsChanged(views::Textfield* sender,
++                                     const std::u16string& new_contents) {
++  if (model_ && !closing_) {
++    model_->SetText(new_contents);
++  }
++}
++
++bool CommandBarView::HandleKeyEvent(views::Textfield* sender,
++                                    const ui::KeyEvent& key_event) {
++  if (key_event.type() != ui::EventType::kKeyPressed) {
++    return false;
++  }
++  return HandleKey(key_event.key_code(), key_event.IsShiftDown());
++}
++
++void CommandBarView::OnWidgetActivationChanged(views::Widget* widget,
++                                               bool active) {
++  if (widget == GetWidget()) {
++    if (active) {
++      was_active_ = true;
++    } else if (was_active_) {
++      // Another window or app came to the front.
++      Close();
++    }
++    return;
++  }
++  // The browser window became active again after the bar had been: a click
++  // outside the bar, into the window. A bar opened while the app was in the
++  // background never had activation; the app coming to the front activates
++  // the browser window, and that must not close the bar.
++  if (active && was_active_) {
++    Close();
++  }
++}
++
++void CommandBarView::OnWidgetBoundsChanged(views::Widget* widget,
++                                           const gfx::Rect& new_bounds) {
++  // The browser window moved or changed size: centre the bar on its page
++  // area again. The bar's own bounds changes come here too; ignore those.
++  if (widget != GetWidget()) {
++    UpdateBounds();
++  }
++}
++
++void CommandBarView::OnWidgetDestroying(views::Widget* widget) {
++  widget_observations_.RemoveObservation(widget);
++  if (widget != GetWidget()) {
++    Teardown();
++  }
++}
++
++void CommandBarView::AddedToWidget() {
++  if (!widget_observations_.IsObservingSource(GetWidget())) {
++    widget_observations_.AddObservation(GetWidget());
++  }
++  BrowserView* const browser_view =
++      window_ ? BrowserView::GetBrowserViewForBrowser(window_) : nullptr;
++  if (browser_view && browser_view->GetWidget() &&
++      !widget_observations_.IsObservingSource(browser_view->GetWidget())) {
++    widget_observations_.AddObservation(browser_view->GetWidget());
++  }
++}
++
++void CommandBarView::Reopen(Mode mode) {
++  if (!model_ || closing_ || in_choose_) {
++    return;
++  }
++  if (model_->mode() != mode) {
++    model_ = std::make_unique<CommandBarModel>(
++        window_, mode,
++        base::BindRepeating(&CommandBarView::OnRowsChanged,
++                            base::Unretained(this)));
++  }
++  StartText();
++  if (GetWidget()) {
++    GetWidget()->Activate();
++  }
++  textfield_->RequestFocus();
++}
++
++void CommandBarView::StartText() {
++  std::u16string text;
++  if (model_->mode() == Mode::kEditCurrent) {
++    if (tabs::TabInterface* const tab = window_->GetActiveTabInterface()) {
++      text = base::UTF8ToUTF16(tab->GetContents()->GetVisibleURL().spec());
++    }
++  }
++  textfield_->SetText(text);
++  textfield_->SelectAll(/*reversed=*/false);
++  model_->SetText(text);
++}
++
++bool CommandBarView::HandleKey(ui::KeyboardCode key, bool shift) {
++  if (!model_ || closing_) {
++    return false;
++  }
++  switch (key) {
++    case ui::VKEY_UP:
++      model_->Move(-1);
++      return true;
++    case ui::VKEY_DOWN:
++      model_->Move(1);
++      return true;
++    case ui::VKEY_TAB:
++      model_->Move(shift ? -1 : 1);
++      return true;
++    case ui::VKEY_RETURN:
++      Choose();
++      return true;
++    case ui::VKEY_ESCAPE:
++      Close();
++      return true;
++    default:
++      return false;
++  }
++}
++
++bool CommandBarView::Choose() {
++  if (!model_ || closing_ || in_choose_) {
++    return false;
++  }
++  in_choose_ = true;
++  const bool ran = model_->Choose();
++  in_choose_ = false;
++  if (ran) {
++    Close();
++  }
++  return ran;
++}
++
++void CommandBarView::OnRowPressed(size_t index) {
++  if (!model_ || index >= model_->rows().size()) {
++    return;
++  }
++  // Not from inside the click: choosing rebuilds the rows, this one too.
++  // The row is remembered, so a list that changed in between does not run
++  // another row.
++  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++      FROM_HERE,
++      base::BindOnce(&CommandBarView::ChooseIndex, weak_factory_.GetWeakPtr(),
++                     index, model_->rows()[index]));
++}
++
++void CommandBarView::ChooseIndex(size_t index, const Row& pressed) {
++  if (!model_ || closing_ || index >= model_->rows().size()) {
++    return;
++  }
++  const Row& row = model_->rows()[index];
++  if (row.kind != pressed.kind || row.url != pressed.url ||
++      row.action_id != pressed.action_id ||
++      row.tab_handle != pressed.tab_handle) {
++    return;
++  }
++  model_->Move(static_cast<int>(index) -
++               static_cast<int>(model_->selected()));
++  Choose();
++}
++
++void CommandBarView::OnRowsChanged() {
++  if (refresh_pending_) {
++    return;
++  }
++  refresh_pending_ = true;
++  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++      FROM_HERE,
++      base::BindOnce(&CommandBarView::Refresh, weak_factory_.GetWeakPtr()));
++}
++
++void CommandBarView::Refresh() {
++  refresh_pending_ = false;
++  if (!model_ || closing_) {
++    return;
++  }
++  if (!SameRows(shown_rows_, model_->rows())) {
++    RebuildRows();
++  }
++  UpdateSelection();
++}
++
++void CommandBarView::RebuildRows() {
++  // Lookups for rows that are gone are not needed any more.
++  favicon_tracker_.TryCancelAll();
++  favicon_requests_.clear();
++
++  shown_rows_ = model_->rows();
++  row_views_.clear();
++  list_->RemoveAllChildViews();
++  for (size_t i = 0; i < shown_rows_.size(); ++i) {
++    row_views_.push_back(list_->AddChildView(std::make_unique<RowView>(
++        shown_rows_[i], IconFor(shown_rows_[i]),
++        base::BindRepeating(&CommandBarView::OnRowPressed,
++                            base::Unretained(this), i))));
++  }
++  list_->SetVisible(!shown_rows_.empty());
++  UpdateBounds();
++}
++
++void CommandBarView::UpdateSelection() {
++  const SkColor colour = SpaceSwitcherView::GetSpaceColour(window_);
++  for (size_t i = 0; i < row_views_.size(); ++i) {
++    row_views_[i]->SetSelected(i == model_->selected(), colour);
++  }
++  // The focus stays in the text field; screen readers follow the selected
++  // row through the field's active descendant.
++  if (model_->selected() < row_views_.size()) {
++    textfield_->GetViewAccessibility().SetActiveDescendant(
++        *row_views_[model_->selected()]);
++  } else {
++    textfield_->GetViewAccessibility().ClearActiveDescendant();
++  }
++}
++
++ui::ImageModel CommandBarView::IconFor(const Row& row) {
++  const ui::ImageModel default_icon = favicon::GetDefaultFaviconModel();
++  switch (row.kind) {
++    case RowKind::kSearch:
++      return ui::ImageModel::FromVectorIcon(vector_icons::kSearchIcon,
++                                            ui::kColorIcon, kIconSize);
++    case RowKind::kAction:
++      return ui::ImageModel::FromVectorIcon(vector_icons::kSettingsIcon,
++                                            ui::kColorIcon, kIconSize);
++    case RowKind::kOpenTab: {
++      // The favicon the tab shows.
++      tabs::TabInterface* const tab = tabs::TabHandle(row.tab_handle).Get();
++      favicon::ContentFaviconDriver* const driver =
++          tab ? favicon::ContentFaviconDriver::FromWebContents(
++                    tab->GetContents())
++              : nullptr;
++      if (driver && !driver->GetFavicon().IsEmpty()) {
++        return ui::ImageModel::FromImage(driver->GetFavicon());
++      }
++      break;
++    }
++    case RowKind::kBookmark:
++    case RowKind::kHistory:
++    case RowKind::kRecentlyClosed:
++    case RowKind::kUrl:
++      break;
++  }
++  if (!row.url.is_valid()) {
++    return default_icon;
++  }
++  if (const auto cached = favicons_.find(row.url); cached != favicons_.end()) {
++    return cached->second;
++  }
++  // From the local favicon database only; nothing is fetched from the web.
++  favicon::FaviconService* const service =
++      FaviconServiceFactory::GetForProfile(window_->GetProfile(),
++                                           ServiceAccessType::EXPLICIT_ACCESS);
++  if (service && favicon_requests_.insert(row.url).second) {
++    service->GetFaviconImageForPageURL(
++        row.url,
++        base::BindOnce(&CommandBarView::OnFavicon, base::Unretained(this),
++                       row.url),
++        &favicon_tracker_);
++  }
++  return default_icon;
++}
++
++void CommandBarView::OnFavicon(const GURL& url,
++                               const favicon_base::FaviconImageResult& result) {
++  favicon_requests_.erase(url);
++  if (result.image.IsEmpty()) {
++    return;
++  }
++  const ui::ImageModel icon = ui::ImageModel::FromImage(result.image);
++  favicons_[url] = icon;
++  for (size_t i = 0; i < row_views_.size() && i < shown_rows_.size(); ++i) {
++    if (shown_rows_[i].url == url && shown_rows_[i].kind != RowKind::kOpenTab &&
++        shown_rows_[i].kind != RowKind::kSearch &&
++        shown_rows_[i].kind != RowKind::kAction) {
++      row_views_[i]->SetIcon(icon);
++    }
++  }
++}
++
++gfx::Rect CommandBarView::ComputeBounds() const {
++  BrowserView* const browser_view =
++      window_ ? BrowserView::GetBrowserViewForBrowser(window_) : nullptr;
++  if (!browser_view || !browser_view->contents_container()) {
++    return gfx::Rect();
++  }
++  const gfx::Rect area = browser_view->contents_container()->GetBoundsInScreen();
++  const int width =
++      std::max(0, std::min(kBarWidth, area.width() - 2 * kSideMargin));
++  const int height = GetHeightForWidth(width);
++  const int top = area.y() + std::min(kTopOffset, area.height() / 6);
++  return gfx::Rect(area.x() + (area.width() - width) / 2, top, width, height);
++}
++
++void CommandBarView::UpdateBounds() {
++  if (!GetWidget() || closing_) {
++    return;
++  }
++  const gfx::Rect bounds = ComputeBounds();
++  if (!bounds.IsEmpty()) {
++    GetWidget()->SetBounds(bounds);
++  }
++}
++
++void CommandBarView::Close() {
++  if (closing_) {
++    return;
++  }
++  closing_ = true;
++  // A new bar can open while this widget is still going away.
++  user_data_.reset();
++  if (GetWidget()) {
++    // Asynchronous: Close() can be reached from inside the model.
++    GetWidget()->Close();
++  }
++}
++
++void CommandBarView::Teardown() {
++  user_data_.reset();
++  if (in_choose_) {
++    // Choose() is still running inside the model; let it return first.
++    base::SequencedTaskRunner::GetCurrentDefault()->DeleteSoon(
++        FROM_HERE, std::move(model_));
++  } else {
++    model_.reset();
++  }
++  window_ = nullptr;
++  Close();
++}
++
++BEGIN_METADATA(CommandBarView)
++END_METADATA
++
++}  // namespace browserlt::command_bar
+--- /dev/null
++++ b/chrome/browser/browserlt/command_bar/command_bar_view.h
+@@ -0,0 +1,185 @@
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this
++// file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++#ifndef CHROME_BROWSER_BROWSERLT_COMMAND_BAR_COMMAND_BAR_VIEW_H_
++#define CHROME_BROWSER_BROWSERLT_COMMAND_BAR_COMMAND_BAR_VIEW_H_
++
++#include <stddef.h>
++
++#include <map>
++#include <memory>
++#include <set>
++#include <string>
++#include <vector>
++
++#include "base/memory/raw_ptr.h"
++#include "base/memory/weak_ptr.h"
++#include "base/scoped_multi_source_observation.h"
++#include "base/task/cancelable_task_tracker.h"
++#include "chrome/browser/browserlt/command_bar/command_bar_model.h"
++#include "chrome/browser/browserlt/command_bar/command_bar_rows.h"
++#include "ui/base/metadata/metadata_header_macros.h"
++#include "ui/base/models/image_model.h"
++#include "ui/base/unowned_user_data/scoped_unowned_user_data.h"
++#include "ui/events/keycodes/keyboard_codes.h"
++#include "ui/gfx/geometry/rect.h"
++#include "ui/views/controls/textfield/textfield_controller.h"
++#include "ui/views/view.h"
++#include "ui/views/widget/widget.h"
++#include "ui/views/widget/widget_observer.h"
++#include "url/gurl.h"
++
++class BrowserWindowInterface;
++
++namespace favicon_base {
++struct FaviconImageResult;
++}  // namespace favicon_base
++
++namespace views {
++class Textfield;
++}  // namespace views
++
++namespace browserlt::command_bar {
++
++class CommandBarView;
++
++// Opens the bar in `window`, or focuses it when it is already open (switching
++// its mode). Does nothing for a window without a browser view.
++void ShowCommandBar(BrowserWindowInterface* window, Mode mode);
++
++// The open bar of `window`, or nullptr. A bar that is closing is not open.
++// Used by the debug page.
++CommandBarView* GetCommandBar(BrowserWindowInterface* window);
++
++// What IDC_LT_COMMAND_BAR (Cmd+T) and IDC_LT_COMMAND_BAR_EDIT (Cmd+L) run in
++// `window`: the bar for a new tab or for the current tab. With kLtCommandBar
++// off they run IDC_NEW_TAB and IDC_FOCUS_LOCATION instead.
++void RunCommandBarCommand(BrowserWindowInterface* window, int command_id);
++
++// The command bar: a text field over a list of at most kMaxRows rows, in a
++// borderless widget of its own, a child of the browser window's widget,
++// centred near the top of the page area.
++//
++// The bar lives as long as its widget, which owns it through the view
++// hierarchy. It closes on Esc, after a row ran, when it loses activation
++// (a click outside it, another window or app), and when its browser window
++// closes.
++//
++// The views framework only lets a list of friends derive from
++// WidgetDelegateView, so the widget gets a default delegate and this is its
++// contents view.
++class CommandBarView : public views::View,
++                       public views::TextfieldController,
++                       public views::WidgetObserver {
++  METADATA_HEADER(CommandBarView, views::View)
++
++ public:
++  DECLARE_USER_DATA(CommandBarView);
++
++  CommandBarView(BrowserWindowInterface* window, Mode mode);
++  CommandBarView(const CommandBarView&) = delete;
++  CommandBarView& operator=(const CommandBarView&) = delete;
++  ~CommandBarView() override;
++
++  // Types `text` as if the user had replaced the field's text with it.
++  void SetTextForTesting(const std::u16string& text);
++
++  // Presses `key` in the text field: VKEY_DOWN, VKEY_UP, VKEY_TAB (next
++  // row), VKEY_RETURN or VKEY_ESCAPE. False for any other key, and for
++  // VKEY_RETURN when the selected row did not run.
++  bool PressForTesting(ui::KeyboardCode key);
++
++  // The text in the field.
++  std::u16string GetTextForTesting() const;
++
++  // The rows and the selection. Only valid while the bar is open.
++  const CommandBarModel& model() const;
++
++  // views::TextfieldController:
++  void ContentsChanged(views::Textfield* sender,
++                       const std::u16string& new_contents) override;
++  bool HandleKeyEvent(views::Textfield* sender,
++                      const ui::KeyEvent& key_event) override;
++
++  // views::WidgetObserver:
++  void OnWidgetActivationChanged(views::Widget* widget, bool active) override;
++  void OnWidgetDestroying(views::Widget* widget) override;
++  void OnWidgetBoundsChanged(views::Widget* widget,
++                             const gfx::Rect& new_bounds) override;
++
++  // views::View:
++  void AddedToWidget() override;
++
++ private:
++  friend void ShowCommandBar(BrowserWindowInterface* window, Mode mode);
++
++  class RowView;
++
++  // Shows the bar again: a new model when `mode` differs, the text reset and
++  // selected, and the bar activated.
++  void Reopen(Mode mode);
++  // Puts the text the mode starts with into the field, selected, and starts
++  // the query.
++  void StartText();
++
++  // Arrows, Tab, Return and Esc. True when the key was used.
++  bool HandleKey(ui::KeyboardCode key, bool shift);
++  // Runs the selected row and closes the bar when it ran.
++  bool Choose();
++  void OnRowPressed(size_t index);
++  // Runs row `index` if it is still the row that was pressed.
++  void ChooseIndex(size_t index, const Row& pressed);
++
++  // The model's rows or selection changed. The row views are brought up to
++  // date on the next turn of the message loop: the change can come from
++  // inside Choose(), even from a click on one of the row views.
++  void OnRowsChanged();
++  void Refresh();
++  void RebuildRows();
++  void UpdateSelection();
++
++  // The icon of a row; for an address, the local favicon once it is known.
++  ui::ImageModel IconFor(const Row& row);
++  void OnFavicon(const GURL& url, const favicon_base::FaviconImageResult& result);
++
++  // Where the bar goes, in screen coordinates; empty without a browser view.
++  gfx::Rect ComputeBounds() const;
++  void UpdateBounds();
++
++  // Starts closing the bar. It is no longer the window's bar from here on.
++  void Close();
++  // The browser window is going away: drop everything that points at it.
++  void Teardown();
++
++  raw_ptr<BrowserWindowInterface> window_;
++  std::unique_ptr<CommandBarModel> model_;
++  std::unique_ptr<ui::ScopedUnownedUserData<CommandBarView>> user_data_;
++
++  raw_ptr<views::Textfield> textfield_ = nullptr;
++  raw_ptr<views::View> list_ = nullptr;
++  std::vector<raw_ptr<RowView>> row_views_;
++  // The rows the row views show.
++  std::vector<Row> shown_rows_;
++
++  // Local favicons by page URL, and the lookups that are running.
++  std::map<GURL, ui::ImageModel> favicons_;
++  std::set<GURL> favicon_requests_;
++  base::CancelableTaskTracker favicon_tracker_;
++
++  bool refresh_pending_ = false;
++  bool closing_ = false;
++  bool in_choose_ = false;
++  // The bar closes when it or its browser window loses activation, but only
++  // once the bar had it: a bar in an app that is not in front never gets it,
++  // and must stay open when the app comes to the front.
++  bool was_active_ = false;
++
++  base::ScopedMultiSourceObservation<views::Widget, views::WidgetObserver>
++      widget_observations_{this};
++  base::WeakPtrFactory<CommandBarView> weak_factory_{this};
++};
++
++}  // namespace browserlt::command_bar
++
++#endif  // CHROME_BROWSER_BROWSERLT_COMMAND_BAR_COMMAND_BAR_VIEW_H_
