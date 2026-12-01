@@ -156,18 +156,25 @@ xattr -cs "$app"
 # self-signed one is enough (Keychain Access > Certificate Assistant > Create
 # a Certificate: name "LT Browser Dev", Self-Signed Root, Code Signing).
 SIGN_IDENTITY="${SIGN_IDENTITY:-LT Browser Dev}"
-if security find-identity -p codesigning 2>/dev/null | grep -qF "\"$SIGN_IDENTITY\""; then
-  echo "==> signing with certificate: $SIGN_IDENTITY"
-  codesign --force --deep --sign "$SIGN_IDENTITY" "$app" >/dev/null 2>&1 || die "codesign with \"$SIGN_IDENTITY\" failed"
-else
-  echo "==> signing ad-hoc (no certificate named \"$SIGN_IDENTITY\" in the keychain)"
-  codesign --force --deep --sign - "$app" >/dev/null 2>&1 || die "codesign failed"
-fi
-codesign --verify --deep --strict "$app" || die "signature does not verify"
+sign_app() {
+  if security find-identity -p codesigning 2>/dev/null | grep -qF "\"$SIGN_IDENTITY\""; then
+    echo "==> signing $(basename "$1") with certificate: $SIGN_IDENTITY"
+    codesign --force --deep --sign "$SIGN_IDENTITY" "$1" >/dev/null 2>&1 || die "codesign with \"$SIGN_IDENTITY\" failed"
+  else
+    echo "==> signing $(basename "$1") ad-hoc (no certificate named \"$SIGN_IDENTITY\" in the keychain)"
+    codesign --force --deep --sign - "$1" >/dev/null 2>&1 || die "codesign failed"
+  fi
+  codesign --verify --deep --strict "$1" || die "signature of $1 does not verify"
+}
+sign_app "$app"
 
 # Two copies: build/<Product>.app for the person using it, and
 # build/<Product>-test.app for the test scripts, so tests never touch a copy
-# that is in use.
+# that is in use. The test copy gets its own bundle id (<id>.test): with the
+# same id, macOS treats both as one app, so a crash in a test counted toward
+# the owner's app ("reopen windows?" at its next start) and Finder or the
+# Dock could open the test copy instead. Tests still pass their own
+# --user-data-dir; the bundle id does not choose the profile folder.
 for dest in "$ROOT/build/$product-test.app" "$ROOT/build/$product.app"; do
   if pgrep -f "$dest/Contents/" >/dev/null; then
     die "$dest is running; quit it and re-run this script (the new build is at $app)"
@@ -175,5 +182,10 @@ for dest in "$ROOT/build/$product-test.app" "$ROOT/build/$product.app"; do
   rm -rf "$dest"
   cp -R "$app" "$dest"
 done
+test_app="$ROOT/build/$product-test.app"
+main_id=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$test_app/Contents/Info.plist")
+/usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $main_id.test" "$test_app/Contents/Info.plist" \
+  || die "could not set the test copy's bundle id"
+sign_app "$test_app"
 say "done"
 printf '%s\n' "$dest"
