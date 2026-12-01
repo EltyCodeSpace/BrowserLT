@@ -15,3 +15,5 @@ browserlt/0009-glass-sidebar.patch
 browserlt/0010-spaces.patch
 browserlt/0011-continue-session-default.patch
 browserlt/0012-arc-shortcuts.patch
+browserlt/0013-space-switcher.patch
+browserlt/0014-space-storage.patch

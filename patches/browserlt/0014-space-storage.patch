@@ -1,0 +1,672 @@
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+#
+# Each Space keeps its own site data (the owner, 2026-11-30: "session data is
+# shared over Spaces, that is not the target"; the plan had this in phase 2).
+# On by default (the owner, 2026-12-01: "turn it on");
+# --disable-features=LtSpaceStorage switches it off, and with it off nothing
+# in this patch changes what the browser does.
+#
+# What a Space gets: its own cookies, logins, local storage, IndexedDB,
+# service workers and cache. What stays the profile's, shared by all Spaces:
+# history, bookmarks, saved passwords, extensions, settings, downloads.
+# The first Space ("Personal") uses the profile's own storage, so nothing
+# that is logged in today is lost.
+#
+# How: every other Space has a "storage", a random 16-digit name kept with
+# the Space in the preferences (never the Space's id: ids are used again).
+# It names one of the profile's storage partitions (content::StoragePartition,
+# the mechanism behind <webview> and isolated web apps; on disk
+# <profile>/Storage/ext/ltspace/<hash>/). A tab's page is created in the
+# storage of its Space with content::SiteInstance::
+# CreateForFixedStoragePartition and stays there whatever it navigates to.
+# A page cannot be moved to another storage. So a tab belongs to the Space
+# whose storage its page is in, and the Spaces service keeps it there.
+#
+# New files, chrome/browser/browserlt/storage/ (target
+# //chrome/browser/browserlt/storage, a leaf on content and base, so every
+# place below can depend on it): space_storage.{h,cc} with the switch, the
+# site instance for a storage, the storage of a page, and two callbacks the
+# Spaces service fills in (the storage for a new tab in a window, and the
+# list of all storages of a profile).
+#
+# Hooks in Chromium files, one per way a tab's page comes into being or its
+# data is handled:
+#  - chrome/browser/ui/navigator/browser_navigator.cc: a new tab without an
+#    opener (Cmd+T, a link from another app, tabs.create, DevTools) is
+#    created in the storage of the Space the window shows. With an opener
+#    (window.open) Chromium already keeps the opener's storage.
+#  - content/browser/browsing_instance.cc: a site instance with a fixed
+#    storage partition always gets its site set, as Chromium does for guests.
+#    Without this a tab whose first page is blank (or any address that
+#    "assigns no site") dropped the partition, ran its first real page in the
+#    profile's storage and then crashed on a CHECK
+#    (BrowsingInstance::ComputeSiteInfoForURL). Found with the first
+#    prototype; the owner's crash report of 2026-11-30 21:49 is that crash.
+#  - content/browser/web_contents/web_contents_impl.cc: a window opened
+#    without opener (rel=noopener, and every target=_blank link) from a page
+#    with a fixed storage partition stays in that partition. Chromium did
+#    this for guests only; such a tab landed in the profile's storage.
+#  - content/browser/preloading/prerender/prerender_new_tab_handle.cc: the
+#    same for a page prerendered for a new tab.
+#  - chrome/browser/resource_coordinator/tab_lifecycle_unit.cc: a tab put to
+#    sleep by Memory Saver gets a new, empty page object; it is created in
+#    the storage the old one was in.
+#  - chrome/browser/sessions/session_service_base.cc: the storage of a tab is
+#    written into the session as the tab's extra data "lt_space_storage",
+#    when the tab is inserted and when the session file is rebuilt.
+#    chrome/browser/ui/browser_live_tab_context.cc: the same for a closed
+#    tab. chrome/browser/ui/browser_tabrestore.cc: session restore and
+#    "reopen closed tab" create the page in that storage.
+#  - chrome/browser/browsing_data/chrome_browsing_data_remover_delegate.cc:
+#    what "Clear browsing data" clears in the profile's storage it clears in
+#    every Space's storage too, with the same filter and time range (the way
+#    Chromium does it for isolated web apps).
+#  - chrome/browser/web_applications/commands/
+#    garbage_collect_storage_partitions_command.cc: Chromium's clean-up of
+#    storage partitions (it runs after an extension or web app is removed and
+#    deletes every partition directory that is not on its list) keeps the
+#    Spaces' directories.
+#  - six BUILD.gn deps.
+# In patch 0010 (the Spaces service and the debug page):
+#  - Space::storage, stored as "storage" in browserlt.spaces.list; a Space
+#    made before this (or with the switch off) gets one the first time the
+#    browser starts with the switch on.
+#  - A tab that is in no group goes to the Space whose storage it is in (the
+#    shown Space when that fits), and a tab found in the group of a Space
+#    with another storage is moved to its own Space (session restore and
+#    focus mode put tabs into groups on their own). Tabs in no group are now
+#    always taken in, not only when one of them is the active tab.
+#  - Deleting a Space: its tabs cannot move to the first Space with their
+#    pages, so each address is opened in a new tab in the first Space (loaded
+#    again, logged out of the deleted Space's accounts) and the old tabs are
+#    closed. Back/forward history and anything typed into a page are lost.
+#    The Space's files are deleted by Chromium's clean-up at the next start
+#    (the service sets the preference that asks for it).
+#  - Debug page: "space_storage", "storage" per Space and per tab,
+#    ?discard=<n> (puts a tab to sleep now), and ?command= also takes
+#    "reopen closed tab" and "duplicate tab".
+# Consequences to know:
+#  - Tabs of a Space made before the switch was on are pages in the
+#    profile's storage: with the switch on they are moved to Personal, where
+#    their logins are. The Space keeps its name and colour and starts empty.
+#  - sessionStorage of a tab outside the profile's storage is not kept over
+#    a restart (Chromium saves it for the default partition only).
+#  - Each Space with tabs has its own network context and its pages never
+#    share a process with another Space's: more memory. Not measured.
+#  - An extension page (chrome-extension://) opened in a tab of a Space runs
+#    in that Space's storage, not in the extension's own. Not tried.
+#  - "Delete Space" asks no question although it now throws away logins.
+# NOT covered, a tab made this way is in the profile's storage whatever Space
+# shows it: Google's contextual tasks and password-change pages, sign-in and
+# profile-picker pages, payment-handler and Drive-picker windows, tabs opened
+# by a WebUI dialog or by an extension's background page, and a popup or app
+# window turned into a tab. (Most of these features have no server to talk to
+# in this build.) Clear-on-exit for "session only" cookies covers the
+# profile's storage only.
+--- a/chrome/browser/browsing_data/BUILD.gn
++++ b/chrome/browser/browsing_data/BUILD.gn
+@@ -97,6 +97,7 @@
+   }
+ 
+   deps = [
++    "//chrome/browser/browserlt/storage",
+     ":browsing_data",
+     ":constants",
+     "//chrome/browser:browser_process",
+--- a/chrome/browser/browsing_data/chrome_browsing_data_remover_delegate.cc
++++ b/chrome/browser/browsing_data/chrome_browsing_data_remover_delegate.cc
+@@ -37,6 +37,7 @@
+ #include "chrome/browser/autofill/personal_data_manager_factory.h"
+ #include "chrome/browser/bookmarks/bookmark_model_factory.h"
+ #include "chrome/browser/browser_process.h"
++#include "chrome/browser/browserlt/storage/space_storage.h"
+ #include "chrome/browser/browsing_data/chrome_browsing_data_remover_constants.h"
+ #include "chrome/browser/browsing_data/navigation_entry_remover.h"
+ #include "chrome/browser/content_settings/host_content_settings_map_factory.h"
+@@ -1518,6 +1519,27 @@
+     }
+   }
+ #endif  // !BUILDFLAG(IS_ANDROID)
++
++  //////////////////////////////////////////////////////////////////////////////
++  // BrowserLT: Spaces with their own site data.
++  // What is cleared in the profile's own storage is cleared in the storage of
++  // every Space too, with the same filter and time range, in the same way as
++  // for Isolated Web Apps above.
++  if (!filter_builder->GetStoragePartitionConfig().has_value()) {
++    const uint64_t space_remove_mask =
++        content::BrowsingDataRemover::DATA_TYPE_ON_STORAGE_PARTITION &
++        remove_mask;
++    if (space_remove_mask) {
++      for (const content::StoragePartitionConfig& partition :
++           browserlt::SpaceStorageConfigs(profile_)) {
++        auto space_filter_builder = filter_builder->Copy();
++        space_filter_builder->SetStoragePartitionConfig(partition);
++        profile_->GetBrowsingDataRemover()->RemoveWithFilter(
++            delete_begin, delete_end, space_remove_mask, origin_type_mask,
++            std::move(space_filter_builder));
++      }
++    }
++  }
+ 
+   //////////////////////////////////////////////////////////////////////////////
+   // DATA_TYPE_TABS
+--- a/chrome/browser/resource_coordinator/BUILD.gn
++++ b/chrome/browser/resource_coordinator/BUILD.gn
+@@ -123,6 +123,7 @@
+     ]
+ 
+     deps += [
++      "//chrome/browser/browserlt/storage",
+       "//chrome/browser/devtools",
+       "//chrome/browser/memory",
+       "//chrome/browser/permissions",
+--- a/chrome/browser/resource_coordinator/tab_lifecycle_unit.cc
++++ b/chrome/browser/resource_coordinator/tab_lifecycle_unit.cc
+@@ -17,6 +17,7 @@
+ #include "base/notreached.h"
+ #include "base/process/process_metrics.h"
+ #include "build/build_config.h"
++#include "chrome/browser/browserlt/storage/space_storage.h"
+ #include "chrome/browser/devtools/devtools_window.h"
+ #include "chrome/browser/media/webrtc/media_capture_devices_dispatcher.h"
+ #include "chrome/browser/media/webrtc/media_stream_capture_indicator.h"
+@@ -281,6 +282,9 @@
+       content::WebContents::CreateParams::kNoRendererProcess;
+   create_params.last_active_time = old_contents->GetLastActiveTime();
+   create_params.last_active_time_ticks = old_contents->GetLastActiveTimeTicks();
++  // BrowserLT: the tab wakes up in the storage it went to sleep in.
++  create_params.site_instance = browserlt::SiteInstanceForStorage(
++      tab_strip_model_->profile(), browserlt::StorageOf(old_contents), GURL());
+   std::unique_ptr<content::WebContents> null_contents =
+       content::WebContents::Create(create_params);
+   content::WebContents* raw_null_contents = null_contents.get();
+--- a/chrome/browser/sessions/BUILD.gn
++++ b/chrome/browser/sessions/BUILD.gn
+@@ -84,6 +84,7 @@
+ 
+   deps = [
+     "//chrome/browser:buildflags",
++    "//chrome/browser/browserlt/storage",
+     "//chrome/browser/glic",
+     "//chrome/browser/lifetime",
+   ]
+--- a/chrome/browser/sessions/session_service_base.cc
++++ b/chrome/browser/sessions/session_service_base.cc
+@@ -21,6 +21,7 @@
+ #include "build/build_config.h"
+ #include "chrome/browser/apps/app_service/web_contents_app_id_utils.h"
+ #include "chrome/browser/browser_process.h"
++#include "chrome/browser/browserlt/storage/space_storage.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/sessions/session_service_base_observer.h"
+ #include "chrome/browser/sessions/session_service_log.h"
+@@ -286,6 +287,14 @@
+     SetTabExtensionAppID(session_tab_helper->window_id(),
+                          session_tab_helper->session_id(), app_id);
+   }
++  // BrowserLT: which storage the tab's page lives in (that of its Space), so
++  // that session restore can create it there again.
++  if (const std::string storage = browserlt::StorageOf(contents);
++      !storage.empty()) {
++    ScheduleCommand(sessions::CreateAddTabExtraDataCommand(
++        session_tab_helper->session_id(), browserlt::kStorageExtraDataKey,
++        storage));
++  }
+ 
+   // Record the association between the SessionStorageNamespaceHandle and the
+   // tab.
+@@ -618,6 +627,12 @@
+   const SessionID session_id(session_tab_helper->session_id());
+   command_storage_manager()->AppendRebuildCommand(
+       sessions::CreateSetTabWindowCommand(window_id, session_id));
++  // BrowserLT: see TabInserted().
++  if (const std::string storage = browserlt::StorageOf(tab); !storage.empty()) {
++    command_storage_manager()->AppendRebuildCommand(
++        sessions::CreateAddTabExtraDataCommand(
++            session_id, browserlt::kStorageExtraDataKey, storage));
++  }
+ 
+   const int current_index = tab->GetController().GetCurrentEntryIndex();
+   const int min_index =
+--- a/chrome/browser/ui/BUILD.gn
++++ b/chrome/browser/ui/BUILD.gn
+@@ -501,6 +501,7 @@
+       ":browser_window_header",
+       ":tab_ui_helper",
+       "//base",
++      "//chrome/browser/browserlt/storage",
+       "//chrome/browser/apps/app_service",
+       "//chrome/browser/glic",
+       "//chrome/browser/profiles:profile",
+@@ -564,6 +565,7 @@
+       ":ui_features",
+       "//base",
+       "//chrome/browser/apps/app_service",
++      "//chrome/browser/browserlt/storage",
+       "//chrome/browser/glic",
+       "//chrome/browser/performance_manager",
+       "//chrome/browser/profiles:profile",
+--- a/chrome/browser/ui/browser_live_tab_context.cc
++++ b/chrome/browser/ui/browser_live_tab_context.cc
+@@ -17,6 +17,7 @@
+ #include "base/uuid.h"
+ #include "base/values.h"
+ #include "chrome/browser/apps/app_service/web_contents_app_id_utils.h"
++#include "chrome/browser/browserlt/storage/space_storage.h"
+ #include "chrome/browser/glic/glic_tab_restore_helper.h"
+ #include "chrome/browser/performance_manager/public/background_tab_loading_policy.h"
+ #include "chrome/browser/profiles/profile.h"
+@@ -200,6 +201,12 @@
+ 
+   glic::PopulateGlicExtraData(tab_strip_model_->GetTabAtIndex(index),
+                               &extra_data);
++  // BrowserLT: a closed tab is reopened in the storage it was in.
++  if (std::string storage =
++          browserlt::StorageOf(tab_strip_model_->GetWebContentsAt(index));
++      !storage.empty()) {
++    extra_data[browserlt::kStorageExtraDataKey] = std::move(storage);
++  }
+ 
+   return extra_data;
+ }
+--- a/chrome/browser/ui/browser_tabrestore.cc
++++ b/chrome/browser/ui/browser_tabrestore.cc
+@@ -11,6 +11,7 @@
+ #include "base/containers/span.h"
+ #include "build/build_config.h"
+ #include "chrome/browser/apps/app_service/web_contents_app_id_utils.h"
++#include "chrome/browser/browserlt/storage/space_storage.h"
+ #include "chrome/browser/glic/glic_tab_restore_helper.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/sessions/session_restore.h"
+@@ -39,6 +40,7 @@
+ #include "third_party/blink/public/common/user_agent/user_agent_metadata.h"
+ #include "ui/gfx/geometry/size.h"
+ #include "ui/gfx/range/range.h"
++#include "url/gurl.h"
+ 
+ using content::NavigationEntry;
+ using content::RestoreType;
+@@ -71,6 +73,12 @@
+       content::CreateMapWithDefaultSessionStorageNamespace(
+           browser->GetProfile(), session_storage_namespace);
+   WebContents::CreateParams create_params(browser->GetProfile());
++  // BrowserLT: a tab comes back in the storage it was in (that of its Space).
++  if (const auto storage = extra_data.find(browserlt::kStorageExtraDataKey);
++      storage != extra_data.end()) {
++    create_params.site_instance = browserlt::SiteInstanceForStorage(
++        browser->GetProfile(), storage->second, GURL());
++  }
+   create_params.initially_hidden = initially_hidden;
+   create_params.desired_renderer_state =
+       WebContents::CreateParams::kNoRendererProcess;
+--- a/chrome/browser/ui/navigator/BUILD.gn
++++ b/chrome/browser/ui/navigator/BUILD.gn
+@@ -87,6 +87,7 @@
+ 
+     deps += [
+       "//chrome/browser/apps/app_service",
++      "//chrome/browser/browserlt/storage",
+       "//chrome/browser/apps/link_capturing",
+       "//chrome/browser/ui:browser_init_state",
+       "//chrome/browser/ui:browser_window_header",
+--- a/chrome/browser/ui/navigator/browser_navigator.cc
++++ b/chrome/browser/ui/navigator/browser_navigator.cc
+@@ -22,6 +22,7 @@
+ #include "chrome/browser/apps/app_service/web_contents_app_id_utils.h"
+ #include "chrome/browser/apps/link_capturing/link_capturing_tab_data.h"
+ #include "chrome/browser/browser_about_handler.h"
++#include "chrome/browser/browserlt/storage/space_storage.h"
+ #include "chrome/browser/picture_in_picture/picture_in_picture_window_manager.h"
+ #include "chrome/browser/platform_util.h"
+ #include "chrome/browser/prefs/incognito_mode_prefs.h"
+@@ -507,6 +508,15 @@
+       params.opener ? params.opener->GetSiteInstance()
+                     : tab_util::GetSiteInstanceForNewTab(
+                           params.browser->GetProfile(), url);
++  // BrowserLT: a tab of a Space with its own site data is created in that
++  // Space's storage, and stays in it.
++  if (!params.opener) {
++    if (scoped_refptr<content::SiteInstance> in_space =
++            browserlt::SiteInstanceForNewTab(
++                params.browser->GetProfile(), params.browser, url)) {
++      initial_site_instance_for_new_contents = std::move(in_space);
++    }
++  }
+ 
+   WebContents::CreateParams create_params(
+       params.browser->GetProfile(), initial_site_instance_for_new_contents);
+--- a/chrome/browser/web_applications/BUILD.gn
++++ b/chrome/browser/web_applications/BUILD.gn
+@@ -537,6 +537,7 @@
+   ]
+ 
+   deps = [
++    "//chrome/browser/browserlt/storage",
+     ":features",
+     "//base",
+     "//build:branding_buildflags",
+--- a/chrome/browser/web_applications/commands/garbage_collect_storage_partitions_command.cc
++++ b/chrome/browser/web_applications/commands/garbage_collect_storage_partitions_command.cc
+@@ -14,6 +14,7 @@
+ #include "base/functional/concurrent_closures.h"
+ #include "base/memory/weak_ptr.h"
+ #include "base/values.h"
++#include "chrome/browser/browserlt/storage/space_storage.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/web_applications/extensions_manager.h"
+ #include "chrome/browser/web_applications/locks/all_apps_lock.h"
+@@ -74,6 +75,11 @@
+   // Get all paths from Web App system.
+   allowlist.merge(lock_->isolation_delegate().GetIsolatedStoragePaths());
+ 
++  // BrowserLT: the site data of the profile's Spaces.
++  for (base::FilePath& path : browserlt::SpaceStoragePaths(profile_)) {
++    allowlist.insert(std::move(path));
++  }
++
+   base::ListValue* debug_paths =
+       GetMutableDebugValue().EnsureList("allow_list_paths");
+   for (const auto& path : allowlist) {
+--- a/content/browser/browsing_instance.cc
++++ b/content/browser/browsing_instance.cc
+@@ -79,8 +79,11 @@
+   // Some URLs should leave the SiteInstance's site unassigned, though if
+   // `instance` is for a guest, we should always set the site to ensure that it
+   // carries guest information contained within SiteInfo.
++  // BrowserLT: the same for an instance with a fixed storage partition: the
++  // partition is part of the SiteInfo, and a site that stays unassigned drops
++  // it (the first navigation would then run in the default partition).
+   if (SiteInstanceImpl::ShouldAssignSiteForUrlInfo(url_info) ||
+-      isolation_context_.is_guest()) {
++      isolation_context_.is_guest() || is_fixed_storage_partition_) {
+     if (base::FeatureList::IsEnabled(features::kPrecomputeSiteInfo)) {
+       instance->SetSiteInfoAndOriginalUrl(site_info, url_info.url);
+     } else {
+--- a/content/browser/preloading/prerender/prerender_new_tab_handle.cc
++++ b/content/browser/preloading/prerender/prerender_new_tab_handle.cc
+@@ -11,9 +11,11 @@
+ #include "content/browser/preloading/prerender/prerender_host.h"
+ #include "content/browser/preloading/prerender/prerender_host_registry.h"
+ #include "content/browser/preloading/prerender/prerender_metrics.h"
++#include "content/browser/site_instance_impl.h"
+ #include "content/browser/web_contents/web_contents_impl.h"
+ #include "content/common/frame.mojom.h"
+ #include "content/public/browser/web_contents_delegate.h"
++#include "url/gurl.h"
+ 
+ namespace content {
+ 
+@@ -34,6 +36,20 @@
+       initiator_render_frame_host->GetGlobalId();
+   web_contents_create_params_.opener_suppressed = true;
+ 
++  // BrowserLT: a page prerendered for a new tab stays in the initiator's
++  // StoragePartition when that one is fixed (a tab of a Space with its own
++  // site data), as the tab the link would open does.
++  if (SiteInstanceImpl* const initiator_instance =
++          initiator_render_frame_host->GetSiteInstance();
++      initiator_instance->IsFixedStoragePartition() &&
++      !initiator_instance->GetSecurityPrincipal().IsGuest()) {
++    web_contents_create_params_.site_instance =
++        SiteInstance::CreateForFixedStoragePartition(
++            &browser_context, GURL(),
++            initiator_instance->GetSecurityPrincipal()
++                .GetStoragePartitionConfig());
++  }
++
+   // Set the visibility of the prerendering WebContents to HIDDEN until
+   // prerender activation.
+   web_contents_create_params_.initially_hidden = true;
+--- a/content/browser/web_contents/web_contents_impl.cc
++++ b/content/browser/web_contents/web_contents_impl.cc
+@@ -5825,6 +5825,12 @@
+       // as long as they preserve the guest's StoragePartition.
+       site_instance =
+           SiteInstance::CreateForGuest(GetBrowserContext(), partition_config);
++    } else if (source_site_instance->IsFixedStoragePartition()) {
++      // BrowserLT: the same for any opener whose StoragePartition is fixed
++      // (a tab of a Space with its own site data): a noopener window, which
++      // is what a target=_blank link opens, stays in that StoragePartition.
++      site_instance = SiteInstance::CreateForFixedStoragePartition(
++          GetBrowserContext(), GURL(), partition_config);
+     } else {
+       site_instance = SiteInstance::Create(GetBrowserContext());
+     }
+--- /dev/null
++++ b/chrome/browser/browserlt/storage/BUILD.gn
+@@ -0,0 +1,18 @@
++# This Source Code Form is subject to the terms of the Mozilla Public
++# License, v. 2.0. If a copy of the MPL was not distributed with this
++# file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++# A Space's own site data: which storage partition a tab's page is created
++# in. A leaf (content and base only), so the places in Chromium that create a
++# tab's page can depend on it.
++source_set("storage") {
++  sources = [
++    "space_storage.cc",
++    "space_storage.h",
++  ]
++  public_deps = [
++    "//base",
++    "//content/public/browser",
++    "//url",
++  ]
++}
+--- /dev/null
++++ b/chrome/browser/browserlt/storage/space_storage.cc
+@@ -0,0 +1,116 @@
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this
++// file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++#include "chrome/browser/browserlt/storage/space_storage.h"
++
++#include <utility>
++
++#include "base/no_destructor.h"
++#include "content/public/browser/browser_context.h"
++#include "content/public/browser/browser_url_handler.h"
++#include "content/public/browser/render_frame_host.h"
++#include "content/public/browser/site_instance.h"
++#include "content/public/browser/storage_partition.h"
++#include "content/public/browser/storage_partition_config.h"
++#include "content/public/browser/web_contents.h"
++#include "url/gurl.h"
++
++namespace browserlt {
++
++namespace {
++
++// The "domain" all Space storages live in: <profile>/Storage/ext/ltspace/.
++constexpr char kPartitionDomain[] = "ltspace";
++
++NewTabStorageProvider& Provider() {
++  static base::NoDestructor<NewTabStorageProvider> provider;
++  return *provider;
++}
++
++StorageListProvider& ListProvider() {
++  static base::NoDestructor<StorageListProvider> provider;
++  return *provider;
++}
++
++content::StoragePartitionConfig ConfigFor(content::BrowserContext* context,
++                                          const std::string& storage) {
++  return content::StoragePartitionConfig::Create(context, kPartitionDomain,
++                                                 storage, /*in_memory=*/false);
++}
++
++}  // namespace
++
++BASE_FEATURE(kLtSpaceStorage, base::FEATURE_ENABLED_BY_DEFAULT);
++
++void SetNewTabStorageProvider(NewTabStorageProvider provider) {
++  Provider() = std::move(provider);
++}
++
++scoped_refptr<content::SiteInstance> SiteInstanceForStorage(
++    content::BrowserContext* context,
++    const std::string& storage,
++    const GURL& url) {
++  if (storage.empty() || !base::FeatureList::IsEnabled(kLtSpaceStorage)) {
++    return nullptr;
++  }
++  // As tab_util::GetSiteInstanceForNewTab() does: the address that will
++  // really load (chrome://newtab becomes the new tab page's own address).
++  GURL rewritten = url;
++  content::BrowserURLHandler::GetInstance()->RewriteURLIfNecessary(&rewritten,
++                                                                  context);
++  return content::SiteInstance::CreateForFixedStoragePartition(
++      context, rewritten, ConfigFor(context, storage));
++}
++
++void SetStorageListProvider(StorageListProvider provider) {
++  ListProvider() = std::move(provider);
++}
++
++std::vector<content::StoragePartitionConfig> SpaceStorageConfigs(
++    content::BrowserContext* context) {
++  std::vector<content::StoragePartitionConfig> configs;
++  if (!ListProvider() || context->IsOffTheRecord() ||
++      !base::FeatureList::IsEnabled(kLtSpaceStorage)) {
++    return configs;
++  }
++  for (const std::string& storage : ListProvider().Run(context)) {
++    if (!storage.empty()) {
++      configs.push_back(ConfigFor(context, storage));
++    }
++  }
++  return configs;
++}
++
++std::vector<base::FilePath> SpaceStoragePaths(content::BrowserContext* context) {
++  std::vector<base::FilePath> paths;
++  for (const content::StoragePartitionConfig& config :
++       SpaceStorageConfigs(context)) {
++    paths.push_back(context->GetStoragePartition(config)->GetPath());
++  }
++  return paths;
++}
++
++scoped_refptr<content::SiteInstance> SiteInstanceForNewTab(
++    content::BrowserContext* context,
++    BrowserWindowInterface* window,
++    const GURL& url) {
++  if (!Provider() || !window ||
++      !base::FeatureList::IsEnabled(kLtSpaceStorage)) {
++    return nullptr;
++  }
++  return SiteInstanceForStorage(context, Provider().Run(context, window), url);
++}
++
++std::string StorageOf(content::WebContents* contents) {
++  if (!contents) {
++    return std::string();
++  }
++  const content::StoragePartitionConfig& config =
++      contents->GetPrimaryMainFrame()->GetStoragePartition()->GetConfig();
++  return config.partition_domain() == kPartitionDomain
++             ? config.partition_name()
++             : std::string();
++}
++
++}  // namespace browserlt
+--- /dev/null
++++ b/chrome/browser/browserlt/storage/space_storage.h
+@@ -0,0 +1,93 @@
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this
++// file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++#ifndef CHROME_BROWSER_BROWSERLT_STORAGE_SPACE_STORAGE_H_
++#define CHROME_BROWSER_BROWSERLT_STORAGE_SPACE_STORAGE_H_
++
++#include <string>
++#include <vector>
++
++#include "base/feature_list.h"
++#include "base/files/file_path.h"
++#include "base/functional/callback.h"
++#include "base/memory/scoped_refptr.h"
++
++class BrowserWindowInterface;
++class GURL;
++
++namespace content {
++class BrowserContext;
++class SiteInstance;
++class StoragePartitionConfig;
++class WebContents;
++}  // namespace content
++
++namespace browserlt {
++
++// A Space's own site data (cookies, logins, local storage, cache).
++//
++// Every Space but the first has a "storage": a name for one of the profile's
++// storage partitions (content::StoragePartition, the mechanism behind
++// <webview> and isolated web apps). The first Space uses the profile's own
++// storage, whose name here is the empty string. A tab's page is created in
++// the storage of its Space and stays there whatever it navigates to
++// (content::SiteInstance::CreateForFixedStoragePartition); a page cannot be
++// moved to another storage.
++//
++// History, bookmarks, saved passwords, extensions and settings belong to the
++// profile and are shared by all Spaces.
++//
++// On by default; --disable-features=LtSpaceStorage switches it off, and with
++// it off no tab is ever created outside the profile's own storage.
++BASE_DECLARE_FEATURE(kLtSpaceStorage);
++
++// Under this name a tab's storage is written into the session (the tab's
++// "extra data"), for session restore and for reopening a closed tab.
++inline constexpr char kStorageExtraDataKey[] = "lt_space_storage";
++
++// The storage a new tab in `window` gets. Set once, by the Spaces service.
++using NewTabStorageProvider =
++    base::RepeatingCallback<std::string(content::BrowserContext*,
++                                        BrowserWindowInterface*)>;
++void SetNewTabStorageProvider(NewTabStorageProvider provider);
++
++// The site instance for a page created in storage `storage`, about to load
++// `url` (may be empty). Null for the profile's own storage: the caller then
++// does what Chromium does.
++scoped_refptr<content::SiteInstance> SiteInstanceForStorage(
++    content::BrowserContext* context,
++    const std::string& storage,
++    const GURL& url);
++
++// The same for a new tab in `window`: the storage comes from the provider.
++// Null when the switch is off.
++scoped_refptr<content::SiteInstance> SiteInstanceForNewTab(
++    content::BrowserContext* context,
++    BrowserWindowInterface* window,
++    const GURL& url);
++
++// The storages of all Spaces of a profile (without the profile's own). Set
++// once, by the Spaces service.
++using StorageListProvider =
++    base::RepeatingCallback<std::vector<std::string>(content::BrowserContext*)>;
++void SetStorageListProvider(StorageListProvider provider);
++
++// The storage partitions of all Spaces of `context`, for the code that
++// clears browsing data: it is told about one partition at a time. Empty when
++// the switch is off.
++std::vector<content::StoragePartitionConfig> SpaceStorageConfigs(
++    content::BrowserContext* context);
++
++// Where those partitions keep their files, for Chromium's clean-up of
++// storage partitions nothing refers to any more: it deletes every directory
++// that is not on its list.
++std::vector<base::FilePath> SpaceStoragePaths(content::BrowserContext* context);
++
++// The storage the page in `contents` lives in; empty for the profile's own
++// (and for any storage that is not a Space's).
++std::string StorageOf(content::WebContents* contents);
++
++}  // namespace browserlt
++
++#endif  // CHROME_BROWSER_BROWSERLT_STORAGE_SPACE_STORAGE_H_

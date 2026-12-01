@@ -1,0 +1,1005 @@
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+#
+# The Space switcher at the bottom of the sidebar (plan 1b Task 5 Step 2; the
+# plan calls this patch 0011-sidebar-sections, a number that was taken since).
+# New files:
+#  - chrome/browser/browserlt/sidebar/space_switcher_view.{h,cc}, target
+#    //chrome/browser/browserlt/sidebar: browserlt::SpaceSwitcherView, a native
+#    view. One small dot per Space, all the same size and in the sidebar's
+#    icon colour, the shown one bright and the others dim (the owner's
+#    picture, 2026-11-30; the first version drew them in the Space's colour,
+#    the shown one larger), and a "+". The Space's colour is the sidebar tint. A click on a dot shows its Space (SpaceService::SwitchTo). "+" makes
+#    a Space named "New Space" (a number is added when that is taken) in the
+#    first offered colour no Space has, shows it, and opens the rename bubble.
+#    A dot's context menu: "Rename…" (a bubble with one text field, a
+#    ui::DialogModel), "Colour" (nine colours, see patch 0010) and "Delete
+#    Space" (its tabs move to the first Space; switched off for the first
+#    Space). The dots wrap over as many rows as the width needs, so a collapsed
+#    sidebar shows them below each other. The switcher is hidden in a window
+#    that cannot show Spaces: a private or guest window, and any window while
+#    another window of the profile shows Spaces.
+#    Screen readers: the switcher is a radio group named "Spaces", each dot a
+#    radio button named after its Space and checked when shown, the "+" a
+#    button named "New Space".
+#    The view must not depend on the frame views or BrowserView (they depend
+#    on it), so the sidebar hands it two callbacks: one to repaint the tint,
+#    one to keep a hover-expanded sidebar open while the menu or the bubble is.
+#    It brings its dots up to date one turn of the message loop after the
+#    service reports a change: the change may come from a click on a dot, and
+#    the dot must not be destroyed under it.
+#  - chrome/app/lt_strings.grdp, included from generated_resources.grd and
+#    listed in generated_resources.grd.gritdeps (the build checks that list):
+#    the strings of the switcher, and already those of the sidebar sections
+#    and of the "keep pinned tabs awake" setting, which nothing uses yet, so
+#    that adding them later does not recompile the browser again. English
+#    only: none of the 23 strings is translated; other languages show the
+#    English text.
+# Hooks in Chromium files: the three in vertical_tab_strip_region_view.cc and
+# the dep in views/frame/BUILD.gn are in patch 0009, because they touch lines
+# 0009 added and the build script checks every patch on its own against the
+# tree: the switcher is added to the sidebar's content area after the last
+# view there, and OnPaintBackground() takes the tint from
+# SpaceSwitcherView::GetSpaceColour() (the shown Space's colour; the default
+# blue in a window that shows no Spaces or has no Space service).
+# The debug page (patch 0010) describes the switcher under "window"."ui" and
+# can run what a click on a dot, on the "+" and on the menu's colour and
+# delete entries runs (?press=, ?menu=).
+# Verified on 2026-11-30, macOS 27.2, Apple Silicon, build/LT Browser-test.app:
+#  tests/spaces/spaces_macos.py PASS (116 checks; 38 of them new, run 5 and 6
+#  in that file's text), the last run on the app in out/Default with the
+#  restyled dots, because the copy in build/ was in use. Through the debug
+#  page: the switcher is visible
+#  inside the sidebar, in its lower half; one dot for Personal with name,
+#  colour and "shown"; the accessible names; "+" makes and shows a Space with
+#  a free name and the next colour, and the rename bubble is opened for it; a
+#  taken name gets a number and an empty one is refused; a dot shows its Space
+#  and the tint colour follows; the menu's colour entry recolours the Space,
+#  its dot and its tab group; a collapsed sidebar still holds every dot and
+#  the "+" inside its width; a second window shows no switcher; Delete moves
+#  the tabs to Personal, also for a hidden Space whose pinned tab was put
+#  away and for the shown Space with a pinned tab on screen (the pinned tabs
+#  end up pinned in Personal); Personal cannot be deleted; after a restart
+#  and after a kill the switcher has both dots, marks the shown Space and the
+#  tint colour is that Space's; a private window loads a page and the browser
+#  stays up. The rename bubble: in one run it was still open two seconds
+#  after "+" (nothing activated in between), in another, while the Mac was
+#  in use for something else, it was closed by then. Bubbles close when their
+#  window is not the active one; whether that is all there is to it is not
+#  known, so the test prints what it saw and does not fail on it.
+# NOT verified, nobody has looked at the window or touched it (the owner check
+# of plan 1b Task 5 Step 2 is open):
+#  - what the dots, the "+", the menu and the bubble look like, in light and
+#    dark mode, and whether the tint really repaints on a switch (the test
+#    reads the colour the paint code asks for, not pixels);
+#  - a real click, right-click or key press: the test calls the functions the
+#    click runs. That a click in the switcher does not drag the window was
+#    only read from IsPositionInWindowCaption(), which treats every visible
+#    child of the content area as not-caption;
+#  - typing a name in the bubble and pressing Enter (the rename itself is
+#    tested through the service);
+#  - keyboard reach of the dots (they take Chromium's default for buttons,
+#    which on macOS means only with full keyboard access on);
+#  - many Spaces (more rows than fit), right-to-left layout;
+#  - the phone-home, adblock and memory tests were not run again for this.
+--- a/chrome/app/generated_resources.grd
++++ b/chrome/app/generated_resources.grd
+@@ -362,6 +362,9 @@
+       <!-- Skills specific strings -->
+       <part file="skills_strings.grdp" />
+ 
++      <!-- BrowserLT: strings of LT's own interface -->
++      <part file="lt_strings.grdp" />
++
+       <!-- Strings that are only used when VR devices are supported -->
+       <if expr="enable_vr">
+         <part file="vr_strings.grdp" />
+--- a/chrome/app/generated_resources.grd.gritdeps
++++ b/chrome/app/generated_resources.grd.gritdeps
+@@ -10,6 +10,7 @@
+ chrome/app/extensions_strings.grdp
+ chrome/app/glic_strings.grdp
+ chrome/app/gmc_strings.grdp
++chrome/app/lt_strings.grdp
+ chrome/app/media_live_preview_strings.grdp
+ chrome/app/media_router_strings.grdp
+ chrome/app/nearby_share_strings.grdp
+--- /dev/null
++++ b/chrome/app/lt_strings.grdp
+@@ -0,0 +1,82 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- This Source Code Form is subject to the terms of the Mozilla Public
++     License, v. 2.0. If a copy of the MPL was not distributed with this
++     file, You can obtain one at https://mozilla.org/MPL/2.0/. -->
++<!-- Strings of LT's own interface (included from generated_resources.grd).
++     English only: none of these are translated yet. -->
++<grit-part>
++  <!-- The Space switcher at the bottom of the sidebar -->
++  <message name="IDS_LT_SPACES_SWITCHER" is_accessibility_with_no_ui="true" desc="Accessibility label for the row of dots at the bottom of the sidebar, one per Space, used to switch between Spaces. A Space is a named, coloured set of tabs.">
++    Spaces
++  </message>
++  <message name="IDS_LT_SPACE_NEW" desc="Tooltip and accessibility label of the plus button that creates a new Space, and the name a new Space gets until the user renames it.">
++    New Space
++  </message>
++  <message name="IDS_LT_SPACE_RENAME" desc="Context menu entry of a Space that opens a small dialog to give the Space another name.">
++    Rename…
++  </message>
++  <message name="IDS_LT_SPACE_RENAME_TITLE" desc="Title of the small dialog in which the user types a new name for a Space.">
++    Rename Space
++  </message>
++  <message name="IDS_LT_SPACE_NAME" desc="Label of the text field in which the user types the name of a Space.">
++    Name
++  </message>
++  <message name="IDS_LT_SPACE_COLOUR" desc="Context menu entry of a Space that opens a submenu with colours for the Space.">
++    Colour
++  </message>
++  <message name="IDS_LT_SPACE_DELETE" desc="Context menu entry of a Space that removes the Space. Its tabs move to the first Space.">
++    Delete Space
++  </message>
++  <message name="IDS_LT_SPACE_COLOUR_BLUE" desc="A colour a Space can have.">
++    Blue
++  </message>
++  <message name="IDS_LT_SPACE_COLOUR_PURPLE" desc="A colour a Space can have.">
++    Purple
++  </message>
++  <message name="IDS_LT_SPACE_COLOUR_PINK" desc="A colour a Space can have.">
++    Pink
++  </message>
++  <message name="IDS_LT_SPACE_COLOUR_RED" desc="A colour a Space can have.">
++    Red
++  </message>
++  <message name="IDS_LT_SPACE_COLOUR_ORANGE" desc="A colour a Space can have.">
++    Orange
++  </message>
++  <message name="IDS_LT_SPACE_COLOUR_YELLOW" desc="A colour a Space can have.">
++    Yellow
++  </message>
++  <message name="IDS_LT_SPACE_COLOUR_GREEN" desc="A colour a Space can have.">
++    Green
++  </message>
++  <message name="IDS_LT_SPACE_COLOUR_CYAN" desc="A colour a Space can have.">
++    Cyan
++  </message>
++  <message name="IDS_LT_SPACE_COLOUR_GREY" desc="A colour a Space can have.">
++    Grey
++  </message>
++
++  <!-- Sidebar sections (not used yet) -->
++  <message name="IDS_LT_SIDEBAR_FAVOURITES" desc="Header of the sidebar section with the user's favourite sites, shown as a row of icons and shared by all Spaces.">
++    Favourites
++  </message>
++  <message name="IDS_LT_SIDEBAR_PINNED" desc="Header of the sidebar section with the pinned tabs of the Space that is shown.">
++    Pinned
++  </message>
++  <message name="IDS_LT_SIDEBAR_TODAY" desc="Header of the sidebar section with the tabs of the Space that is shown that are not pinned.">
++    Today
++  </message>
++  <message name="IDS_LT_SIDEBAR_CLEAR" desc="Button next to the Today header in the sidebar that closes all tabs of the shown Space that are not pinned.">
++    Clear
++  </message>
++  <message name="IDS_LT_SIDEBAR_CLEAR_ACCNAME" is_accessibility_with_no_ui="true" desc="Accessibility label of the Clear button in the sidebar.">
++    Close the tabs of this Space that are not pinned
++  </message>
++
++  <!-- Settings (not used yet) -->
++  <message name="IDS_LT_SETTINGS_KEEP_PINNED_TABS_AWAKE" desc="Label of a setting on the Performance settings page. A Space is a named set of tabs; only one Space is shown at a time.">
++    Keep pinned tabs of other Spaces awake
++  </message>
++  <message name="IDS_LT_SETTINGS_KEEP_PINNED_TABS_AWAKE_DESCRIPTION" desc="Explanation under the setting 'Keep pinned tabs of other Spaces awake' on the Performance settings page.">
++    Pinned tabs of Spaces that are not shown are not put to sleep. This uses more memory.
++  </message>
++</grit-part>
+--- /dev/null
++++ b/chrome/browser/browserlt/sidebar/BUILD.gn
+@@ -0,0 +1,34 @@
++# This Source Code Form is subject to the terms of the Mozilla Public
++# License, v. 2.0. If a copy of the MPL was not distributed with this
++# file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++# What BrowserLT adds to the sidebar (vertical tab strip): the Space switcher.
++# Native views, used by //chrome/browser/ui/views/frame. It must not depend on
++# that target or on BrowserView; what it needs from the sidebar is handed to
++# it as callbacks.
++source_set("sidebar") {
++  sources = [
++    "space_switcher_view.cc",
++    "space_switcher_view.h",
++  ]
++  public_deps = [
++    "//base",
++    "//chrome/browser/browserlt/spaces",
++    "//skia",
++    "//ui/base",
++    "//ui/menus",
++    "//ui/views",
++  ]
++  deps = [
++    "//cc/paint",
++    "//chrome/app:generated_resources",
++    "//chrome/app/vector_icons",
++    "//chrome/browser/browserlt:sidebar_style",
++    "//chrome/browser/profiles:profile",
++    "//chrome/browser/ui/browser_window",
++    "//ui/accessibility",
++    "//ui/color",
++    "//ui/gfx",
++    "//ui/gfx/geometry",
++  ]
++}
+--- /dev/null
++++ b/chrome/browser/browserlt/sidebar/space_switcher_view.cc
+@@ -0,0 +1,623 @@
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this
++// file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++#include "chrome/browser/browserlt/sidebar/space_switcher_view.h"
++
++#include <algorithm>
++#include <climits>
++#include <map>
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "base/location.h"
++#include "base/no_destructor.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_split.h"
++#include "base/strings/stringprintf.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/task/sequenced_task_runner.h"
++#include "cc/paint/paint_flags.h"
++#include "chrome/app/vector_icons/vector_icons.h"
++#include "chrome/browser/browserlt/sidebar_style.h"
++#include "chrome/browser/browserlt/spaces/space_service_factory.h"
++#include "chrome/browser/browserlt/spaces/spaces_internals_source.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/grit/generated_resources.h"
++#include "ui/accessibility/ax_enums.mojom.h"
++#include "ui/base/interaction/element_identifier.h"
++#include "ui/base/l10n/l10n_util.h"
++#include "ui/base/metadata/metadata_impl_macros.h"
++#include "ui/base/models/dialog_model.h"
++#include "ui/color/color_id.h"
++#include "ui/color/color_provider.h"
++#include "ui/gfx/canvas.h"
++#include "ui/gfx/geometry/point_f.h"
++#include "ui/gfx/geometry/rect.h"
++#include "ui/views/accessibility/view_accessibility.h"
++#include "ui/views/bubble/bubble_border.h"
++#include "ui/views/bubble/bubble_dialog_delegate_view.h"
++#include "ui/views/bubble/bubble_dialog_model_host.h"
++#include "ui/views/controls/button/button.h"
++#include "ui/views/controls/button/image_button.h"
++#include "ui/views/controls/button/image_button_factory.h"
++#include "ui/views/controls/focus_ring.h"
++#include "ui/views/controls/highlight_path_generator.h"
++#include "ui/views/controls/menu/menu_runner.h"
++#include "ui/views/widget/widget.h"
++
++namespace browserlt {
++
++namespace {
++
++// The area a dot or the "+" can be clicked in. Dots sit close together.
++constexpr int kCellHeight = 24;
++constexpr int kDotCellWidth = 16;
++constexpr int kPlusCellWidth = 24;
++constexpr int kDotRadius = 3;
++// How strongly a dot is drawn, in percent of the icon colour.
++constexpr int kDotOpacity = 30;
++constexpr int kHoveredDotOpacity = 60;
++constexpr int kShownDotOpacity = 100;
++constexpr int kPlusIconSize = 14;
++
++// The entries of a dot's context menu. A colour is kColourCommand plus its
++// place in GetSpaceColours().
++constexpr int kRenameCommand = 1;
++constexpr int kDeleteCommand = 2;
++constexpr int kColourMenuCommand = 3;
++constexpr int kColourCommand = 100;
++
++// The names of GetSpaceColours(), in its order.
++constexpr int kColourNames[] = {
++    IDS_LT_SPACE_COLOUR_BLUE,   IDS_LT_SPACE_COLOUR_PURPLE,
++    IDS_LT_SPACE_COLOUR_PINK,   IDS_LT_SPACE_COLOUR_RED,
++    IDS_LT_SPACE_COLOUR_ORANGE, IDS_LT_SPACE_COLOUR_YELLOW,
++    IDS_LT_SPACE_COLOUR_GREEN,  IDS_LT_SPACE_COLOUR_CYAN,
++    IDS_LT_SPACE_COLOUR_GREY,
++};
++
++DEFINE_LOCAL_ELEMENT_IDENTIFIER_VALUE(kSpaceNameFieldId);
++
++// The switcher of each window, for the debug page.
++std::map<BrowserWindowInterface*, SpaceSwitcherView*>& Switchers() {
++  static base::NoDestructor<
++      std::map<BrowserWindowInterface*, SpaceSwitcherView*>>
++      switchers;
++  return *switchers;
++}
++
++std::string Hex(SkColor colour) {
++  return base::StringPrintf("#%06X", colour & 0x00FFFFFF);
++}
++
++base::ListValue BoundsInWindow(const views::View* view) {
++  const gfx::Rect bounds = view->ConvertRectToWidget(view->GetLocalBounds());
++  base::ListValue list;
++  list.Append(bounds.x());
++  list.Append(bounds.y());
++  list.Append(bounds.width());
++  list.Append(bounds.height());
++  return list;
++}
++
++}  // namespace
++
++// One Space in the switcher: a small filled circle, bright when its Space is
++// shown.
++class SpaceSwitcherView::Dot : public views::Button {
++  METADATA_HEADER(Dot, views::Button)
++
++ public:
++  explicit Dot(PressedCallback callback) : Button(std::move(callback)) {
++    SetPreferredSize(gfx::Size(kDotCellWidth, kCellHeight));
++    GetViewAccessibility().SetRole(ax::mojom::Role::kRadioButton);
++    views::InstallCircleHighlightPathGenerator(this);
++    views::FocusRing::Install(this);
++  }
++
++  void SetSpace(const Space& space, bool shown) {
++    if (id_ == space.id && name_ == space.name && colour_ == space.colour &&
++        shown_ == shown) {
++      return;
++    }
++    id_ = space.id;
++    name_ = space.name;
++    colour_ = space.colour;
++    shown_ = shown;
++    GetViewAccessibility().SetName(name_);
++    GetViewAccessibility().SetCheckedState(shown ? ax::mojom::CheckedState::kTrue
++                                                 : ax::mojom::CheckedState::kFalse);
++    SetTooltipText(name_);
++    SchedulePaint();
++  }
++
++  SpaceId id() const { return id_; }
++  SkColor colour() const { return colour_; }
++  bool shown() const { return shown_; }
++  int opacity() const {
++    if (shown_) {
++      return kShownDotOpacity;
++    }
++    return GetState() == STATE_HOVERED || GetState() == STATE_PRESSED
++               ? kHoveredDotOpacity
++               : kDotOpacity;
++  }
++
++  // views::Button:
++  void PaintButtonContents(gfx::Canvas* canvas) override {
++    cc::PaintFlags flags;
++    flags.setAntiAlias(true);
++    flags.setStyle(cc::PaintFlags::kFill_Style);
++    flags.setColor(SkColorSetA(GetColorProvider()->GetColor(ui::kColorIcon),
++                               opacity() * 255 / 100));
++    canvas->DrawCircle(gfx::PointF(GetLocalBounds().CenterPoint()), kDotRadius,
++                       flags);
++  }
++  void OnThemeChanged() override {
++    Button::OnThemeChanged();
++    SchedulePaint();
++  }
++  void StateChanged(ButtonState old_state) override {
++    Button::StateChanged(old_state);
++    SchedulePaint();
++  }
++
++ private:
++  SpaceId id_ = 0;
++  std::u16string name_;
++  SkColor colour_ = kDefaultSpaceColor;
++  bool shown_ = false;
++};
++
++BEGIN_METADATA(SpaceSwitcherView, Dot)
++END_METADATA
++
++// What the rename bubble needs: where the new name goes, and the lock that
++// keeps the sidebar open while the bubble is.
++class SpaceSwitcherView::RenameDelegate : public ui::DialogModelDelegate {
++ public:
++  RenameDelegate(base::WeakPtr<SpaceSwitcherView> switcher,
++                 SpaceId id,
++                 base::ScopedClosureRunner hover_lock)
++      : switcher_(std::move(switcher)),
++        id_(id),
++        hover_lock_(std::move(hover_lock)) {}
++
++  void OnAccepted() {
++    SpaceService* const service = switcher_ ? switcher_->service() : nullptr;
++    if (service) {
++      // A name that is empty is refused and one that is taken gets a number
++      // (SpaceService::RenameSpace).
++      service->RenameSpace(
++          id_, dialog_model()->GetTextfieldByUniqueId(kSpaceNameFieldId)->text());
++    }
++  }
++
++  void OnDestroying() {
++    hover_lock_.RunAndReset();
++    if (switcher_ && switcher_->rename_bubble_space_ == id_) {
++      switcher_->rename_bubble_space_ = 0;
++    }
++  }
++
++ private:
++  const base::WeakPtr<SpaceSwitcherView> switcher_;
++  const SpaceId id_;
++  base::ScopedClosureRunner hover_lock_;
++};
++
++SpaceSwitcherView::SpaceSwitcherView(BrowserWindowInterface* window,
++                                     base::RepeatingClosure on_changed,
++                                     HoverLock hover_lock)
++    : window_(window),
++      on_changed_(std::move(on_changed)),
++      hover_lock_(std::move(hover_lock)) {
++  GetViewAccessibility().SetRole(ax::mojom::Role::kRadioGroup);
++  GetViewAccessibility().SetName(
++      l10n_util::GetStringUTF16(IDS_LT_SPACES_SWITCHER));
++
++  plus_ = AddChildView(views::CreateVectorImageButtonWithNativeTheme(
++      base::BindRepeating(&SpaceSwitcherView::OnPlusPressed,
++                          base::Unretained(this)),
++      kAddIcon, kPlusIconSize));
++  plus_->SetPreferredSize(gfx::Size(kPlusCellWidth, kCellHeight));
++  plus_->GetViewAccessibility().SetName(
++      l10n_util::GetStringUTF16(IDS_LT_SPACE_NEW));
++  plus_->SetTooltipText(l10n_util::GetStringUTF16(IDS_LT_SPACE_NEW));
++
++  if (SpaceService* const service = this->service()) {
++    changed_subscription_ = service->RegisterChangedCallback(
++        base::BindRepeating(&SpaceSwitcherView::OnSpacesChanged,
++                            base::Unretained(this)));
++  }
++  Switchers()[window_] = this;
++  static bool debug_page_set = false;
++  if (!debug_page_set) {
++    debug_page_set = true;
++    SpacesInternalsSource::SetUiHandler(
++        base::BindRepeating(&SpaceSwitcherView::Debug));
++  }
++  Refresh();
++}
++
++SpaceSwitcherView::~SpaceSwitcherView() {
++  // The menu and its models go before the views they point at.
++  menu_runner_.reset();
++  Switchers().erase(window_);
++}
++
++// static
++SkColor SpaceSwitcherView::GetSpaceColour(BrowserWindowInterface* window) {
++  SpaceService* const service =
++      window ? SpaceServiceFactory::GetForProfile(window->GetProfile())
++             : nullptr;
++  // Also before the window's first switch: it shows the first Space then.
++  if (!service || !service->CanShowSpaces(window)) {
++    return kDefaultSpaceColor;
++  }
++  const SpaceId shown = service->GetActiveSpace(window);
++  for (const Space& space : service->GetSpaces()) {
++    if (space.id == shown) {
++      return space.colour;
++    }
++  }
++  return kDefaultSpaceColor;
++}
++
++gfx::Size SpaceSwitcherView::CalculatePreferredSize(
++    const views::SizeBounds& available_size) const {
++  const std::vector<int> rows = RowWidths(
++      available_size.width().is_bounded() ? available_size.width().value()
++                                          : INT_MAX);
++  return gfx::Size(std::ranges::max(rows),
++                   static_cast<int>(rows.size()) * kCellHeight);
++}
++
++void SpaceSwitcherView::Layout(PassKey) {
++  std::vector<views::View*> cells(dots_.begin(), dots_.end());
++  cells.push_back(plus_);
++  const std::vector<int> rows = RowWidths(width());
++  size_t row = 0;
++  // Each row is centred.
++  int x = (width() - rows[0]) / 2;
++  int used = 0;
++  for (views::View* const cell : cells) {
++    const int cell_width = cell == plus_ ? kPlusCellWidth : kDotCellWidth;
++    if (used > 0 && used + cell_width > rows[row]) {
++      ++row;
++      used = 0;
++      x = (width() - rows[row]) / 2;
++    }
++    cell->SetBounds(x + used, static_cast<int>(row) * kCellHeight, cell_width,
++                    kCellHeight);
++    used += cell_width;
++  }
++}
++
++std::vector<int> SpaceSwitcherView::RowWidths(int available_width) const {
++  std::vector<int> rows = {0};
++  for (size_t i = 0; i <= dots_.size(); ++i) {
++    const int cell_width = i == dots_.size() ? kPlusCellWidth : kDotCellWidth;
++    if (rows.back() > 0 && rows.back() + cell_width > available_width) {
++      rows.push_back(0);
++    }
++    rows.back() += cell_width;
++  }
++  return rows;
++}
++
++void SpaceSwitcherView::ShowContextMenuForViewImpl(
++    views::View* source,
++    const gfx::Point& point,
++    ui::mojom::MenuSourceType source_type) {
++  const auto it = std::ranges::find_if(
++      dots_, [source](const Dot* dot) { return dot == source; });
++  SpaceService* const service = this->service();
++  if (it == dots_.end() || !service) {
++    return;
++  }
++  menu_space_ = (*it)->id();
++  menu_runner_.reset();
++  colour_menu_model_ = std::make_unique<ui::SimpleMenuModel>(this);
++  const base::span<const SpaceColour> colours = GetSpaceColours();
++  for (size_t i = 0; i < colours.size() && i < std::size(kColourNames); ++i) {
++    colour_menu_model_->AddRadioItemWithStringId(
++        kColourCommand + static_cast<int>(i), kColourNames[i], /*group_id=*/1);
++  }
++  menu_model_ = std::make_unique<ui::SimpleMenuModel>(this);
++  menu_model_->AddItemWithStringId(kRenameCommand, IDS_LT_SPACE_RENAME);
++  menu_model_->AddSubMenuWithStringId(kColourMenuCommand, IDS_LT_SPACE_COLOUR,
++                                      colour_menu_model_.get());
++  menu_model_->AddSeparator(ui::NORMAL_SEPARATOR);
++  menu_model_->AddItemWithStringId(kDeleteCommand, IDS_LT_SPACE_DELETE);
++
++  menu_hover_lock_ = hover_lock_.Run();
++  menu_runner_ = std::make_unique<views::MenuRunner>(
++      menu_model_.get(),
++      views::MenuRunner::HAS_MNEMONICS | views::MenuRunner::CONTEXT_MENU,
++      base::BindRepeating(&SpaceSwitcherView::OnMenuClosed,
++                          weak_factory_.GetWeakPtr()));
++  menu_runner_->RunMenuAt(GetWidget(), nullptr, gfx::Rect(point, gfx::Size()),
++                          views::MenuAnchorPosition::kTopLeft, source_type);
++}
++
++bool SpaceSwitcherView::IsCommandIdChecked(int command_id) const {
++  const SpaceService* const service = this->service();
++  const base::span<const SpaceColour> colours = GetSpaceColours();
++  const size_t index = static_cast<size_t>(command_id - kColourCommand);
++  if (!service || command_id < kColourCommand || index >= colours.size()) {
++    return false;
++  }
++  for (const Space& space : service->GetSpaces()) {
++    if (space.id == menu_space_) {
++      return space.colour == colours[index].colour;
++    }
++  }
++  return false;
++}
++
++bool SpaceSwitcherView::IsCommandIdEnabled(int command_id) const {
++  const SpaceService* const service = this->service();
++  if (!service) {
++    return false;
++  }
++  // The first Space ("Personal") cannot be deleted.
++  return command_id != kDeleteCommand ||
++         service->GetSpaces().front().id != menu_space_;
++}
++
++void SpaceSwitcherView::ExecuteCommand(int command_id, int event_flags) {
++  RunMenuCommand(menu_space_, command_id);
++}
++
++SpaceService* SpaceSwitcherView::service() const {
++  return SpaceServiceFactory::GetForProfile(window_->GetProfile());
++}
++
++void SpaceSwitcherView::OnSpacesChanged() {
++  if (refresh_pending_) {
++    return;
++  }
++  refresh_pending_ = true;
++  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++      FROM_HERE, base::BindOnce(&SpaceSwitcherView::Refresh,
++                                weak_factory_.GetWeakPtr()));
++}
++
++void SpaceSwitcherView::Refresh() {
++  refresh_pending_ = false;
++  SpaceService* const service = this->service();
++  const bool show = service && service->CanShowSpaces(window_);
++  const std::vector<Space> spaces =
++      show ? service->GetSpaces() : std::vector<Space>();
++  const SpaceId shown = show ? service->GetActiveSpace(window_) : 0;
++
++  const size_t before = dots_.size();
++  while (dots_.size() > spaces.size()) {
++    Dot* const dot = dots_.back();
++    dots_.pop_back();
++    RemoveChildViewT(dot);
++  }
++  while (dots_.size() < spaces.size()) {
++    const size_t index = dots_.size();
++    Dot* const dot = AddChildViewAt(
++        std::make_unique<Dot>(base::BindRepeating(
++            &SpaceSwitcherView::OnDotPressed, base::Unretained(this), index)),
++        index);
++    dot->set_context_menu_controller(this);
++    dots_.push_back(dot);
++  }
++  for (size_t i = 0; i < spaces.size(); ++i) {
++    dots_[i]->SetSpace(spaces[i], spaces[i].id == shown);
++  }
++  SetVisible(show);
++  if (dots_.size() != before) {
++    PreferredSizeChanged();
++  }
++  // The service reports every change of the tab strip; the sidebar only
++  // needs a repaint when its tint changes.
++  if (const SkColor tint = GetSpaceColour(window_); tint != last_tint_) {
++    last_tint_ = tint;
++    on_changed_.Run();
++  }
++}
++
++void SpaceSwitcherView::OnDotPressed(size_t index) {
++  SpaceService* const service = this->service();
++  if (service && index < dots_.size()) {
++    service->SwitchTo(window_, dots_[index]->id());
++  }
++}
++
++void SpaceSwitcherView::OnPlusPressed() {
++  SpaceService* const service = this->service();
++  if (!service || !service->CanShowSpaces(window_)) {
++    return;
++  }
++  const SpaceId id = service->CreateSpace(
++      l10n_util::GetStringUTF16(IDS_LT_SPACE_NEW), NextColour());
++  if (!id) {
++    return;
++  }
++  service->SwitchTo(window_, id);
++  // After the dots are brought up to date (posted by the calls above): the
++  // bubble points at the new dot.
++  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++      FROM_HERE, base::BindOnce(&SpaceSwitcherView::ShowRenameBubble,
++                                weak_factory_.GetWeakPtr(), id));
++}
++
++bool SpaceSwitcherView::RunMenuCommand(SpaceId id, int command_id) {
++  SpaceService* const service = this->service();
++  if (!service) {
++    return false;
++  }
++  const std::vector<Space> spaces = service->GetSpaces();
++  if (std::ranges::find(spaces, id, &Space::id) == spaces.end()) {
++    return false;
++  }
++  if (command_id == kRenameCommand) {
++    ShowRenameBubble(id);
++    return true;
++  }
++  if (command_id == kDeleteCommand) {
++    if (spaces.front().id == id) {
++      return false;
++    }
++    service->DeleteSpace(id);
++    return true;
++  }
++  const base::span<const SpaceColour> colours = GetSpaceColours();
++  const size_t index = static_cast<size_t>(command_id - kColourCommand);
++  if (command_id < kColourCommand || index >= colours.size()) {
++    return false;
++  }
++  service->SetSpaceColour(id, colours[index].colour);
++  return true;
++}
++
++void SpaceSwitcherView::ShowRenameBubble(SpaceId id) {
++  SpaceService* const service = this->service();
++  if (!service || !GetWidget()) {
++    return;
++  }
++  const std::vector<Space> spaces = service->GetSpaces();
++  const auto space = std::ranges::find(spaces, id, &Space::id);
++  if (space == spaces.end()) {
++    return;
++  }
++  const auto dot = std::ranges::find(dots_, id, &Dot::id);
++  views::View* const anchor = dot == dots_.end()
++                                  ? static_cast<views::View*>(this)
++                                  : static_cast<views::View*>(*dot);
++
++  auto delegate = std::make_unique<RenameDelegate>(weak_factory_.GetWeakPtr(),
++                                                   id, hover_lock_.Run());
++  RenameDelegate* const delegate_ptr = delegate.get();
++  auto model =
++      ui::DialogModel::Builder(std::move(delegate))
++          .SetTitle(l10n_util::GetStringUTF16(IDS_LT_SPACE_RENAME_TITLE))
++          .AddTextfield(kSpaceNameFieldId,
++                        l10n_util::GetStringUTF16(IDS_LT_SPACE_NAME),
++                        space->name)
++          .AddOkButton(base::BindOnce(&RenameDelegate::OnAccepted,
++                                      base::Unretained(delegate_ptr)))
++          .AddCancelButton(base::DoNothing())
++          .SetInitiallyFocusedField(kSpaceNameFieldId)
++          .SetDialogDestroyingCallback(base::BindOnce(
++              &RenameDelegate::OnDestroying, base::Unretained(delegate_ptr)))
++          .Build();
++  auto bubble = std::make_unique<views::BubbleDialogModelHost>(
++      std::move(model), anchor, views::BubbleBorder::BOTTOM_LEFT);
++  rename_bubble_space_ = id;
++  last_rename_bubble_space_ = id;
++  views::BubbleDialogDelegate::CreateBubbleDeprecated(
++      std::move(bubble), views::Widget::InitParams::NATIVE_WIDGET_OWNS_WIDGET)
++      ->Show();
++}
++
++void SpaceSwitcherView::OnMenuClosed() {
++  menu_hover_lock_.RunAndReset();
++}
++
++SkColor SpaceSwitcherView::NextColour() const {
++  const base::span<const SpaceColour> colours = GetSpaceColours();
++  const std::vector<Space> spaces = service()->GetSpaces();
++  for (const SpaceColour& offered : colours) {
++    if (std::ranges::find(spaces, offered.colour, &Space::colour) ==
++        spaces.end()) {
++      return offered.colour;
++    }
++  }
++  return colours[spaces.size() % colours.size()].colour;
++}
++
++// static
++base::DictValue SpaceSwitcherView::Debug(BrowserWindowInterface* window,
++                                         const std::string& action,
++                                         const std::string& value) {
++  base::DictValue answer;
++  const auto it = Switchers().find(window);
++  SpaceSwitcherView* const switcher =
++      it == Switchers().end() ? nullptr : it->second;
++  if (action.empty()) {
++    answer.Set("tint", Hex(GetSpaceColour(window)));
++    if (switcher) {
++      answer.Merge(switcher->Describe());
++    }
++    return answer;
++  }
++  bool ok = false;
++  if (switcher && action == "press") {
++    // What a click on the "+" or on a dot runs.
++    size_t index = 0;
++    if (value == "plus") {
++      switcher->OnPlusPressed();
++      ok = true;
++    } else if (base::StringToSizeT(value, &index) &&
++               index < switcher->dots_.size()) {
++      switcher->OnDotPressed(index);
++      ok = true;
++    }
++  } else if (switcher && action == "menu") {
++    // "<dot>:delete" or "<dot>:colour:<n>": what the menu entry runs.
++    const std::vector<std::string> parts = base::SplitString(
++        value, ":", base::TRIM_WHITESPACE, base::SPLIT_WANT_ALL);
++    size_t index = 0;
++    int colour = 0;
++    if (parts.size() >= 2 && base::StringToSizeT(parts[0], &index) &&
++        index < switcher->dots_.size()) {
++      const SpaceId id = switcher->dots_[index]->id();
++      if (parts.size() == 2 && parts[1] == "delete") {
++        ok = switcher->RunMenuCommand(id, kDeleteCommand);
++      } else if (parts.size() == 3 && parts[1] == "colour" &&
++                 base::StringToInt(parts[2], &colour) && colour >= 0) {
++        ok = switcher->RunMenuCommand(id, kColourCommand + colour);
++      }
++    }
++  }
++  answer.Set("ok", ok);
++  return answer;
++}
++
++base::DictValue SpaceSwitcherView::Describe() const {
++  base::DictValue answer;
++  // The sidebar: the switcher sits in its content area.
++  if (parent() && parent()->parent()) {
++    answer.Set("sidebar", BoundsInWindow(parent()->parent()));
++  }
++  answer.Set("rename_bubble", rename_bubble_space_);
++  answer.Set("rename_bubble_last", last_rename_bubble_space_);
++  base::DictValue switcher;
++  switcher.Set("visible", IsDrawn());
++  switcher.Set("bounds", BoundsInWindow(this));
++  switcher.Set("name",
++               base::UTF16ToUTF8(GetViewAccessibility().GetCachedName()));
++  base::ListValue dots;
++  for (const Dot* const dot : dots_) {
++    base::DictValue dict;
++    dict.Set("id", dot->id());
++    dict.Set("name",
++             base::UTF16ToUTF8(dot->GetViewAccessibility().GetCachedName()));
++    dict.Set("colour", Hex(dot->colour()));
++    dict.Set("active", dot->shown());
++    dict.Set("opacity", dot->opacity());
++    dict.Set("bounds", BoundsInWindow(dot));
++    dots.Append(std::move(dict));
++  }
++  switcher.Set("dots", std::move(dots));
++  base::DictValue plus;
++  plus.Set("name",
++           base::UTF16ToUTF8(plus_->GetViewAccessibility().GetCachedName()));
++  plus.Set("bounds", BoundsInWindow(plus_));
++  switcher.Set("plus", std::move(plus));
++  answer.Set("switcher", std::move(switcher));
++  return answer;
++}
++
++BEGIN_METADATA(SpaceSwitcherView)
++END_METADATA
++
++}  // namespace browserlt
+--- /dev/null
++++ b/chrome/browser/browserlt/sidebar/space_switcher_view.h
+@@ -0,0 +1,149 @@
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this
++// file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++#ifndef CHROME_BROWSER_BROWSERLT_SIDEBAR_SPACE_SWITCHER_VIEW_H_
++#define CHROME_BROWSER_BROWSERLT_SIDEBAR_SPACE_SWITCHER_VIEW_H_
++
++#include <memory>
++#include <string>
++#include <vector>
++
++#include "base/callback_list.h"
++#include "base/functional/callback.h"
++#include "base/functional/callback_helpers.h"
++#include "base/memory/raw_ptr.h"
++#include "base/memory/weak_ptr.h"
++#include "base/values.h"
++#include "chrome/browser/browserlt/spaces/space_service.h"
++#include "third_party/skia/include/core/SkColor.h"
++#include "ui/base/metadata/metadata_header_macros.h"
++#include "ui/menus/simple_menu_model.h"
++#include "ui/views/context_menu_controller.h"
++#include "ui/views/view.h"
++
++class BrowserWindowInterface;
++
++namespace views {
++class ImageButton;
++class MenuRunner;
++}  // namespace views
++
++namespace browserlt {
++
++// The Space switcher at the bottom of the sidebar: one small dot per Space,
++// all the same size and in the sidebar's icon colour, the shown one bright
++// and the others dim (the owner's picture, 2026-11-30), and a "+" that makes
++// a Space. The Space's own colour is the sidebar tint, not the dot. A click
++// on a dot shows its Space; its context menu renames, recolours or deletes
++// it. The dots wrap over as many rows as the width needs, so a collapsed
++// sidebar shows them below each other.
++//
++// Hidden in a window that cannot show Spaces (a private window, a window of a
++// profile whose Spaces are shown in another window, Spaces switched off).
++class SpaceSwitcherView : public views::View,
++                          public views::ContextMenuController,
++                          public ui::SimpleMenuModel::Delegate {
++  METADATA_HEADER(SpaceSwitcherView, views::View)
++
++ public:
++  // Keeps a sidebar that is only expanded because the pointer is over it
++  // from collapsing, for as long as the returned object lives.
++  using HoverLock = base::RepeatingCallback<base::ScopedClosureRunner()>;
++
++  // `on_changed` runs when the shown Space or its colour may have changed
++  // (the sidebar repaints its tint).
++  SpaceSwitcherView(BrowserWindowInterface* window,
++                    base::RepeatingClosure on_changed,
++                    HoverLock hover_lock);
++  SpaceSwitcherView(const SpaceSwitcherView&) = delete;
++  SpaceSwitcherView& operator=(const SpaceSwitcherView&) = delete;
++  ~SpaceSwitcherView() override;
++
++  // The colour for the sidebar tint of `window`: the colour of the Space it
++  // shows, or the default colour when it shows none.
++  static SkColor GetSpaceColour(BrowserWindowInterface* window);
++
++  // views::View:
++  gfx::Size CalculatePreferredSize(
++      const views::SizeBounds& available_size) const override;
++  void Layout(PassKey) override;
++
++  // views::ContextMenuController:
++  void ShowContextMenuForViewImpl(
++      views::View* source,
++      const gfx::Point& point,
++      ui::mojom::MenuSourceType source_type) override;
++
++  // ui::SimpleMenuModel::Delegate:
++  bool IsCommandIdChecked(int command_id) const override;
++  bool IsCommandIdEnabled(int command_id) const override;
++  void ExecuteCommand(int command_id, int event_flags) override;
++
++ private:
++  class Dot;
++  class RenameDelegate;
++
++  SpaceService* service() const;
++
++  // The service reported a change. The dots are brought up to date on the
++  // next turn of the message loop: the change may come from a click on one
++  // of them.
++  void OnSpacesChanged();
++  void Refresh();
++
++  void OnDotPressed(size_t index);
++  void OnPlusPressed();
++  // Runs an entry of the context menu for Space `id`. False when the entry
++  // does not exist or is switched off.
++  bool RunMenuCommand(SpaceId id, int command_id);
++  void ShowRenameBubble(SpaceId id);
++  void OnMenuClosed();
++
++  // The width of each row of dots (the "+" is the last cell) when rows may
++  // be `available_width` wide. At least one row; a row holds at least one
++  // cell.
++  std::vector<int> RowWidths(int available_width) const;
++
++  // The colour for a new Space: the first of the offered colours no Space
++  // has.
++  SkColor NextColour() const;
++
++  // For the debug page (chrome://lt-spaces-internals): what the switcher of
++  // `window` looks like to the layout and to a screen reader, or, with an
++  // `action`, the result of running what a click runs.
++  static base::DictValue Debug(BrowserWindowInterface* window,
++                               const std::string& action,
++                               const std::string& value);
++  base::DictValue Describe() const;
++
++  const raw_ptr<BrowserWindowInterface> window_;
++  const base::RepeatingClosure on_changed_;
++  const HoverLock hover_lock_;
++
++  std::vector<raw_ptr<Dot>> dots_;
++  raw_ptr<views::ImageButton> plus_ = nullptr;
++  bool refresh_pending_ = false;
++  // The tint colour the sidebar was last asked to paint.
++  SkColor last_tint_ = SK_ColorTRANSPARENT;
++
++  // The context menu that is open, and the Space it is for.
++  SpaceId menu_space_ = 0;
++  std::unique_ptr<ui::SimpleMenuModel> menu_model_;
++  std::unique_ptr<ui::SimpleMenuModel> colour_menu_model_;
++  std::unique_ptr<views::MenuRunner> menu_runner_;
++  base::ScopedClosureRunner menu_hover_lock_;
++
++  // The Space whose rename bubble is open; 0 when none is.
++  SpaceId rename_bubble_space_ = 0;
++  // The Space the rename bubble was last opened for. For the debug page: a
++  // bubble closes as soon as its window is not the active one.
++  SpaceId last_rename_bubble_space_ = 0;
++
++  base::CallbackListSubscription changed_subscription_;
++  base::WeakPtrFactory<SpaceSwitcherView> weak_factory_{this};
++};
++
++}  // namespace browserlt
++
++#endif  // CHROME_BROWSER_BROWSERLT_SIDEBAR_SPACE_SWITCHER_VIEW_H_

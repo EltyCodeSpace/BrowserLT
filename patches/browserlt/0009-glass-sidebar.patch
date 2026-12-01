@@ -35,6 +35,12 @@
 #    kVerticalTabCornerRadius (8, unchanged) now come from sidebar_style.h.
 #  - three BUILD.gn deps (layout_constants, vertical_tab_strip_region_view, and the
 #    test host).
+#  - 2026-11-30, for patch 0013 (the Space switcher), kept here because they touch
+#    lines this patch adds and every patch is checked on its own against the tree:
+#    in vertical_tab_strip_region_view.cc the switcher is added to the sidebar's
+#    content area and the tint colour is the shown Space's
+#    (browserlt::SpaceSwitcherView::GetSpaceColour) instead of the default; one more
+#    dep in views/frame/BUILD.gn. This patch therefore needs 0010 and 0013 to build.
 # Not done, listed so nobody assumes it:
 #  - Sidebar corner radius 12 (kSidebarCornerRadius, SidebarStyle::corner_radius) is
 #    defined but not used for drawing. The sidebar's corners are the window's own
@@ -357,26 +363,36 @@
      case LayoutConstant::kVerticalTabMinWidth:
 --- a/chrome/browser/ui/views/frame/BUILD.gn
 +++ b/chrome/browser/ui/views/frame/BUILD.gn
-@@ -564,6 +564,7 @@
+@@ -564,6 +564,8 @@
      ":safe_invoke",
      ":shadow",
      "//chrome/app:generated_resources",
 +    "//chrome/browser/browserlt:sidebar_paint",
++    "//chrome/browser/browserlt/sidebar",
      "//chrome/browser/ui:browser_actions",
      "//chrome/browser/ui:browser_element_identifiers",
      "//chrome/browser/ui:layout_constants",
 --- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
 +++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
-@@ -17,6 +17,8 @@
+@@ -10,6 +10,7 @@
+ 
+ #include "base/callback_list.h"
+ #include "base/functional/bind.h"
++#include "base/functional/callback_helpers.h"
+ #include "base/i18n/number_formatting.h"
+ #include "base/i18n/rtl.h"
+ #include "base/metrics/histogram_functions.h"
+@@ -17,6 +18,9 @@
  #include "base/metrics/user_metrics_action.h"
  #include "base/numerics/safe_conversions.h"
  #include "base/time/time.h"
++#include "chrome/browser/browserlt/sidebar/space_switcher_view.h"
 +#include "chrome/browser/browserlt/sidebar_paint.h"
 +#include "chrome/browser/browserlt/sidebar_style.h"
  #include "chrome/browser/ui/actions/chrome_action_id.h"
  #include "chrome/browser/ui/animation/browser_animation_controller.h"
  #include "chrome/browser/ui/animation/browser_animation_types.h"
-@@ -67,6 +69,7 @@
+@@ -67,6 +71,7 @@
  #include "ui/compositor/layer.h"
  #include "ui/display/screen.h"
  #include "ui/events/event.h"
@@ -384,7 +400,32 @@
  #include "ui/gfx/geometry/point.h"
  #include "ui/views/controls/button/label_button.h"
  #include "ui/views/controls/focus_ring.h"
-@@ -503,6 +506,19 @@
+@@ -192,6 +197,24 @@
+   gemini_button_ =
+       content_area_view_->AddChildView(std::make_unique<views::View>());
+ 
++  // BrowserLT: the Space switcher, at the bottom of the sidebar. It asks for
++  // a repaint when the shown Space changes (the tint is its colour).
++  content_area_view_
++      ->AddChildView(std::make_unique<browserlt::SpaceSwitcherView>(
++          browser_view->browser(),
++          base::BindRepeating(&views::View::SchedulePaint,
++                              base::Unretained(this)),
++          base::BindRepeating(
++              [](VerticalTabStripRegionView* region) {
++                return base::ScopedClosureRunner(
++                    base::DoNothingWithBoundArgs(region->GetExpandOnHoverLock(
++                        ExpandOnHoverLockType::kKeepCurrentState)));
++              },
++              base::Unretained(this))))
++      ->SetProperty(views::kMarginsKey,
++                    gfx::Insets::TLBR(4, region_horizontal_padding, 0,
++                                      region_horizontal_padding));
++
+   // Views that go into the content area above
+   // --------------
+ 
+@@ -503,6 +526,20 @@
    if (drop_arrow()) {
      drop_arrow()->SetIndex(drop_arrow()->index());
    }
@@ -400,7 +441,8 @@
 +      browserlt::GetSidebarStyle(
 +          /*glass_available=*/!bg->primary_color().is_opaque(),
 +          color_utils::IsDark(GetColorProvider()->GetColor(kColorToolbar)),
-+          browserlt::kDefaultSpaceColor));
++          browserlt::SpaceSwitcherView::GetSpaceColour(
++              browser_view()->browser())));
  }
  
  views::View* VerticalTabStripRegionView::GetDefaultFocusableChild() {

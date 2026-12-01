@@ -5,9 +5,11 @@
 
 Drives the browser with chromedriver and reads and steers Spaces through the
 debug page chrome://lt-spaces-internals (JSON; ?create=<name>, ?switch=<id>,
-?newtab=1, ?pin=<tab index>, ?unpin=<tab index>, ?restore=1, ?command=<id> act
-on the window the page is in). Pages come from a local server
-on 127.0.0.1; nothing else is contacted by the test.
+?newtab=1, ?pin=<tab index>, ?unpin=<tab index>, ?restore=1, ?command=<id>,
+?rename=<id>:<name>, ?colour=<id>:<RRGGBB>, ?press=<dot index|plus> and
+?menu=<dot index>:<colour:<n>|delete> act on the window the page is in).
+Pages come from a local server on 127.0.0.1; nothing else is contacted by the
+test.
 
 Run 1, fresh profile:
   1. Before anything: one Space "Personal", the window untouched.
@@ -57,8 +59,30 @@ pinned, and Personal's pinned tab pinned again once Personal is shown. Then
 the browser is killed (SIGKILL) and started once more, with the same checks
 for the state it was killed in.
 
-Not covered: what switching looks like, Cmd+T as a key press, restart
-(plan 1b Task 4), sleeping tabs (Task 3 Step 4).
+Run 4 also gives Personal another colour before the restart and expects it
+back afterwards, with Personal's pages: the tab group takes the Space's
+colour, and the restart finds a Space's tabs by its group's title and colour.
+
+Run 5, fresh profile: the Space switcher at the bottom of the sidebar, as the
+debug page describes it ("ui": the view's place in the window, its dots with
+their accessible names, colours and which one is the shown Space, and the
+sidebar tint). The dots and the "+" are "pressed" by running the function
+their click runs, and the menu entries by running the menu's command; no
+mouse or key event is sent, nothing is seen. Checked: one dot for Personal;
+"+" makes a Space with a free name and the next colour, shows it and opens
+the rename bubble; a name that is taken gets a number, an empty name is
+refused; pressing a dot shows that Space and the tint follows; the menu's
+colour entry recolours the Space and its tab group (the dots themselves are
+not coloured: the shown one is bright, the others dim); a narrow (collapsed)
+sidebar still holds every dot; a second window shows no switcher; "Delete"
+moves the tabs to Personal and Personal itself cannot be deleted.
+
+Run 6, fresh profile, --incognito: a private window has no Spaces. A page
+loads and the browser stays up (the sidebar paints without a Space service).
+
+Not covered: what anything looks like, real clicks and key presses, the
+context menu and the rename bubble as a person uses them, sleeping tabs
+(tests/spaces/sleeping_macos.py).
 
 Usage: spaces_macos.py <app bundle> <chromedriver>
 
@@ -185,6 +209,28 @@ class Session:
             # loads tabs. (Same tab, so nothing is activated.)
             call("POST", f"{self.url}/url", {"url": INTERNALS})
         return json.loads(text)
+
+    def fire(self, handle, query):
+        """Runs the action in `query` from `handle` when the action may close
+        that tab (deleting its Space with Space storage on reopens its pages
+        in Personal and closes the old tabs). Afterwards chromedriver talks to
+        a tab that is still there. The reopened copy of the tab carries the
+        action too; the callers make sure it is refused there."""
+        try:
+            self.go(handle, INTERNALS + query)
+        except RuntimeError as e:
+            if "no such window" not in str(e):
+                raise
+        time.sleep(1)
+        if handle not in self.handles():
+            self.use(self.handles()[0])
+
+    def peek(self):
+        """The debug page's JSON, loaded in the tab chromedriver last talked
+        to, without activating that tab or its window."""
+        call("POST", f"{self.url}/url", {"url": INTERNALS})
+        return json.loads(call("POST", f"{self.url}/execute/sync",
+                               {"script": "return document.body.innerText;", "args": []}))
 
     def new_handle(self, known, seconds=20):
         """The one window handle that is not in `known`."""
@@ -508,6 +554,220 @@ def run_spaces(c, s, app, profile, site):
             and st["window"]["focused_group"] == space(st, "Personal")["group"], st["window"])
 
 
+# The colours of the switcher's menu, in its order (space_service.cc).
+PALETTE = ["#2A6FDB", "#A142F4", "#D01884", "#D93025", "#FA903E", "#F9AB00",
+           "#188038", "#007B83", "#5F6368"]
+GROUP_RED, GROUP_PINK = 2, 5                  # tab_groups::TabGroupColorId
+TOGGLE_COLLAPSE = 34061                       # IDC_TOGGLE_VERTICAL_TABS_COLLAPSE
+
+
+def inside(inner, outer):
+    return (inner[2] > 0 and inner[3] > 0 and inner[0] >= outer[0] and inner[1] >= outer[1]
+            and inner[0] + inner[2] <= outer[0] + outer[2]
+            and inner[1] + inner[3] <= outer[1] + outer[3])
+
+
+def run_switcher(c, s, site):
+    h0 = s.handles()[0]
+    st = s.state(h0)
+    ui = st.get("window", {}).get("ui")
+    c.need("the debug page describes the switcher", isinstance(ui, dict) and "switcher" in ui, st.get("window"))
+    sw = ui["switcher"]
+    personal = st["spaces"][0]["id"]
+    c.check("the switcher is shown, inside the sidebar, at its bottom",
+            sw["visible"] is True and inside(sw["bounds"], ui["sidebar"])
+            and sw["bounds"][1] > ui["sidebar"][1] + ui["sidebar"][3] / 2, ui)
+    c.check("it is named for screen readers", sw["name"] == "Spaces", sw["name"])
+    c.check("one dot, for Personal, in its colour, marked as the shown Space",
+            [(d["id"], d["name"], d["colour"], d["active"]) for d in sw["dots"]]
+            == [(personal, "Personal", PALETTE[0], True)], sw["dots"])
+    c.check("the dot and the + have a place inside the switcher",
+            all(inside(d["bounds"], sw["bounds"]) for d in sw["dots"])
+            and inside(sw["plus"]["bounds"], sw["bounds"]), sw)
+    c.check("the + is named", sw["plus"]["name"] == "New Space", sw["plus"])
+    c.check("the sidebar tint is Personal's colour", ui["tint"] == PALETTE[0], ui["tint"])
+    c.check("nothing happened to the window yet", st["window"]["shows_spaces"] is False, st["window"])
+
+    # "+": a new Space, shown at once, with the rename bubble.
+    known = set(s.handles())
+    st = s.state(h0, "?press=plus")
+    c.check("the + ran", st.get("action", {}).get("pressed") is True, st.get("action"))
+    time.sleep(2)
+    # Read from the tab the test is in (h0, in the background now) so that
+    # nothing is activated: activating a window closes its bubbles.
+    opened = s.peek()["window"]["ui"]
+    hw = s.new_handle(known)
+    st = s.state(hw)
+    ui, sw = st["window"]["ui"], st["window"]["ui"]["switcher"]
+    c.need("+ made a second Space", len(st["spaces"]) == 2, st["spaces"])
+    work = st["spaces"][1]["id"]
+    c.check("the new Space has a free name and the next colour, and is shown",
+            st["spaces"][1]["name"] == "New Space" and st["spaces"][1]["colour"] == PALETTE[1]
+            and st["window"]["active_space"] == work and st["window"]["shows_spaces"] is True
+            and st["window"]["focused_group"] == st["spaces"][1]["group"] != "", st)
+    c.check("two dots, the new one marked", [(d["id"], d["active"]) for d in sw["dots"]]
+            == [(personal, False), (work, True)], sw["dots"])
+    c.check("the shown dot is drawn bright, the other dim, at the same size",
+            sw["dots"][1]["opacity"] == 100 > sw["dots"][0]["opacity"] > 0
+            and sw["dots"][0]["bounds"][2:] == sw["dots"][1]["bounds"][2:], sw["dots"])
+    c.check("the tint follows the new Space", ui["tint"] == PALETTE[1], ui["tint"])
+    # Whether it is still open is not asked: a bubble closes when its window
+    # is not the active one, and the test's window need not be.
+    c.check("the rename bubble was opened for it", ui["rename_bubble_last"] == work, ui)
+    # Not a check: a bubble closes when its window is not the active one,
+    # and whether the test's window is depends on what else the Mac is doing.
+    print("note two seconds later, with nothing activated by the test, the bubble was "
+          + ("still open" if opened["rename_bubble"] == work else "closed"))
+
+    # Names: they are how a Space finds its tabs after a restart.
+    s.state(hw, f"?rename={work}:Work")
+    st = s.state(hw)
+    c.check("renamed: the dot and the tab group carry the new name",
+            st["window"]["ui"]["switcher"]["dots"][1]["name"] == "Work"
+            and space(st, "Work")["group_title"] == "Work", st)
+    s.state(hw, f"?rename={work}:Personal")
+    st = s.state(hw)
+    c.check("a name that is taken gets a number", st["spaces"][1]["name"] == "Personal 2", st["spaces"])
+    st = s.state(hw, f"?rename={work}:%20%20")
+    c.check("an empty name is refused", st["action"]["renamed"] is False
+            and st["spaces"][1]["name"] == "Personal 2", st)
+    s.state(hw, f"?rename={work}:Work")
+
+    # A dot shows its Space.
+    st = s.state(hw, "?press=0")
+    st = s.state(h0)
+    ui = st["window"]["ui"]
+    c.check("pressing Personal's dot shows Personal, and the tint follows",
+            st["window"]["active_space"] == personal
+            and st["window"]["focused_group"] == space(st, "Personal")["group"]
+            and [d["active"] for d in ui["switcher"]["dots"]] == [True, False]
+            and ui["tint"] == PALETTE[0], st["window"])
+
+    # The menu's colour entry: the Space and its tab group.
+    s.state(h0, "?menu=1:colour:2")
+    st = s.state(h0)
+    c.check("the menu recolours a Space, its dot and its tab group",
+            space(st, "Work")["colour"] == PALETTE[2]
+            and st["window"]["ui"]["switcher"]["dots"][1]["colour"] == PALETTE[2]
+            and space(st, "Work")["group_colour"] == GROUP_PINK, space(st, "Work"))
+    st = s.state(h0, "?menu=1:colour:99")
+    c.check("a colour that does not exist is refused", st["action"]["menu"] is False, st["action"])
+
+    # A third Space, then a narrow sidebar.
+    known = set(s.handles())
+    s.state(h0, "?press=plus")
+    h3 = s.new_handle(known)
+    st = s.state(h3)
+    c.check("a third Space: a free name again, the next colour that is not in use",
+            len(st["spaces"]) == 3 and st["spaces"][2]["name"] == "New Space"
+            and st["spaces"][2]["colour"] == PALETTE[1], st["spaces"])
+    wide = st["window"]["ui"]["sidebar"][2]
+    st = s.state(h3, f"?command={TOGGLE_COLLAPSE}")
+    c.check("the collapse command ran", st["action"]["command"] is True, st["action"])
+    time.sleep(2)
+    st = s.state(h3)
+    ui, sw = st["window"]["ui"], st["window"]["ui"]["switcher"]
+    c.check("collapsed: the sidebar is narrow and still holds every dot and the +",
+            ui["sidebar"][2] < wide and sw["visible"] is True and len(sw["dots"]) == 3
+            and inside(sw["bounds"], ui["sidebar"])
+            and all(inside(d["bounds"], sw["bounds"]) for d in sw["dots"])
+            and inside(sw["plus"]["bounds"], sw["bounds"]), ui)
+    s.state(h3, f"?command={TOGGLE_COLLAPSE}")
+    time.sleep(2)
+
+    # Another window of the profile: Spaces live in one window.
+    h2w = call("POST", f"{s.url}/window/new", {"type": "window"})["handle"]
+    st = s.state(h2w)
+    c.check("a second window shows no switcher and the default tint",
+            st["window"]["shows_spaces"] is False
+            and st["window"]["ui"]["switcher"]["visible"] is False
+            and st["window"]["ui"]["tint"] == PALETTE[0], st["window"])
+    s.close(h2w)
+
+    # Delete.
+    st = s.state(h3)
+    third = st["spaces"][2]["id"]
+    s.go(h3, site + "/t1")
+    hd = s.new_tab(h3)
+    s.fire(hd, "?menu=2:delete")
+    st = s.state(s.fresh_tab())
+    c.check("Delete removes the Space and its dot; its page is Personal's now",
+            [x["id"] for x in st["spaces"]] == [personal, work]
+            and len(st["window"]["ui"]["switcher"]["dots"]) == 2
+            and "/t1" in pages(space(st, "Personal"), site)
+            and st["window"]["active_space"] == personal and third not in
+            [d["id"] for d in st["window"]["ui"]["switcher"]["dots"]], st)
+    st = s.state(s.handles()[0], "?menu=0:delete")
+    c.check("Personal cannot be deleted", st["action"]["menu"] is False
+            and len(st["spaces"]) == 2, st)
+
+    def where(st, url):
+        return next(i for i, t in enumerate(st["window"]["tabs"]) if t["url"] == url)
+
+    def settled(st, pins):
+        """Only Personal is left and shown, in focus mode; exactly `pins` are
+        pinned and every other tab is in Personal's group."""
+        p = space(st, "Personal")
+        return ([x["id"] for x in st["spaces"]] == [personal]
+                and st["window"]["active_space"] == personal
+                and st["window"]["focused_group"] == p["group"] != ""
+                and sorted(t["url"] for t in st["window"]["tabs"] if t["pinned"]) == sorted(pins)
+                and all(t["group"] == p["group"] for t in st["window"]["tabs"] if not t["pinned"]))
+
+    # Delete a Space that is not shown and has a pinned tab that was put away.
+    s.state(s.fresh_tab(), "?press=1")
+    hx = s.fresh_tab()
+    s.go(hx, site + "/w-pin")
+    hy = s.new_tab(hx)
+    s.go(hy, site + "/w2")
+    hz = s.new_tab(hx)
+    st = s.state(hz)
+    c.need("Work is shown with two pages", st["window"]["active_space"] == work
+           and pages(space(st, "Work"), site) == ["/w-pin", "/w2"], st)
+    s.state(hz, f"?pin={where(st, site + '/w-pin')}")
+    s.state(hz, "?press=0")
+    hp = s.fresh_tab()
+    st = s.state(hp)
+    c.need("Personal is shown and Work's pinned tab is put away",
+           st["window"]["active_space"] == personal
+           and not any(t["pinned"] for t in st["window"]["tabs"]), st["window"])
+    s.state(hp, "?menu=1:delete")
+    time.sleep(1)
+    st = s.state(hp)
+    c.check("deleting a hidden Space: its pages are Personal's, its pinned tab is pinned there",
+            settled(st, [site + "/w-pin"])
+            and {"/t1", "/w2"} <= set(pages(space(st, "Personal"), site))
+            and "/w-pin" in pages(st["window"]["tabs"], site), st)
+
+    # Delete the Space that is shown, with a pinned tab on screen.
+    known = set(s.handles())
+    s.state(hp, "?press=plus")
+    hx = s.new_handle(known)
+    s.go(hx, site + "/x-pin")
+    hy = s.new_tab(hx)
+    s.go(hy, site + "/x1")
+    hz = s.new_tab(hx)
+    st = s.state(hz)
+    s.state(hz, f"?pin={where(st, site + '/x-pin')}")
+    st = s.state(hz)
+    c.need("the new Space is shown with its own pinned tab only",
+           len(st["spaces"]) == 2 and st["window"]["active_space"] == st["spaces"][1]["id"]
+           and [t["url"] for t in st["window"]["tabs"] if t["pinned"]] == [site + "/x-pin"], st)
+    s.fire(hz, "?menu=1:delete")
+    st = s.state(s.fresh_tab())
+    c.check("deleting the shown Space: its pages are Personal's, both pinned tabs are pinned",
+            settled(st, [site + "/w-pin", site + "/x-pin"])
+            and {"/t1", "/w2", "/x1"} <= set(pages(space(st, "Personal"), site)), st)
+
+
+def run_incognito(c, s, site):
+    h0 = s.handles()[0]
+    s.go(h0, site + "/private")
+    time.sleep(3)
+    c.check("a private window loads a page and the browser stays up",
+            s.script(h0, "return document.title;") == "/private" and len(s.handles()) == 1)
+
+
 def run_keep_awake(c, s, site):
     h0 = s.handles()[0]
     st = s.state(h0)
@@ -573,6 +833,7 @@ def restart_first(c, s, site):
     h0 = s.handles()[0]
     st = s.state(h0, "?create=Work&colour=1E8E3E")
     work, personal = st["action"]["created"], st["spaces"][0]["id"]
+    s.state(h0, f"?colour={personal}:D93025")
     hp = s.new_tab(h0)
     s.go(hp, site + "/p1")
     hpp = s.new_tab(h0)
@@ -589,6 +850,8 @@ def restart_first(c, s, site):
     st = s.state(hd)
     st = s.state(hd, f"?pin={next(i for i, t in enumerate(st['window']['tabs']) if t['url'] == site + '/w-pin')}")
     st = s.state(hd)
+    c.check("before the restart: Personal's tab group took Personal's new colour",
+            space(st, "Personal")["group_colour"] == GROUP_RED, space(st, "Personal"))
     c.need("before the restart: Work shown with its pinned tab, Personal's pinned tab put away",
            st["window"]["active_space"] == work
            and [t["url"] for t in st["window"]["tabs"] if t["pinned"]] == [site + "/w-pin"]
@@ -606,10 +869,18 @@ def check_restored(c, s, site, personal, work, shown, when):
            w is not None and p is not None and w["id"] == work and p["id"] == personal
            and len(st["spaces"]) == 2, st.get("spaces"))
     c.check(f"{when}: Work kept its colour", w["colour"] == "#1E8E3E", w["colour"])
+    c.check(f"{when}: Personal kept its new colour, and so did its tab group",
+            p["colour"] == "#D93025" and p["group_colour"] == GROUP_RED, p)
     c.check(f"{when}: the window shows Spaces, on the Space that was shown",
             st["window"]["shows_spaces"] is True and st["window"]["active_space"] == shown
             and st["window"]["focused_group"] == space(st, "Work" if shown == work else "Personal")["group"] != "",
             st["window"])
+    ui = st["window"]["ui"]
+    c.check(f"{when}: the switcher has both dots, marks the shown Space, and the tint is its colour",
+            ui["switcher"]["visible"] is True
+            and [(d["id"], d["active"]) for d in ui["switcher"]["dots"]]
+            == [(personal, shown == personal), (work, shown == work)]
+            and ui["tint"] == ("#1E8E3E" if shown == work else "#D93025"), ui)
     pins = [t["url"] for t in st["window"]["tabs"] if t["pinned"]]
     own, other = ("/w-pin", "/p-pin") if shown == work else ("/p-pin", "/w-pin")
     c.check(f"{when}: only the shown Space's pinned tab is pinned", pins == [site + own], pins)
@@ -652,7 +923,7 @@ def main(argv):
         return 2
 
     work = pathlib.Path(tempfile.mkdtemp(prefix="browserlt-spaces-"))
-    profiles = [work / "profile1", work / "profile2", work / "profile3", work / "profile4"]
+    profiles = [work / f"profile{n}" for n in range(1, 7)]
     driver_proc = None
     server = None
     c = Checks()
@@ -682,12 +953,14 @@ def main(argv):
         base = f"http://127.0.0.1:{dport}"
 
         awake = {"browserlt.spaces.keep_pinned_tabs_awake": True}
-        for number, (profile, extra, prefs, run) in enumerate((
+        for number, (profile, extra, prefs, run) in zip((1, 2, 3, 5, 6), (
                 (profiles[0], (), None, lambda s: run_spaces(c, s, app, profiles[0], site)),
                 (profiles[1], ("--disable-features=TabGroupsFocusing",), None,
                  lambda s: run_feature_off(c, s)),
                 (profiles[2], (), awake, lambda s: run_keep_awake(c, s, site)),
-        ), start=1):
+                (profiles[4], (), None, lambda s: run_switcher(c, s, site)),
+                (profiles[5], ("--incognito",), None, lambda s: run_incognito(c, s, site)),
+        )):
             print(f"-- run {number}" + (f" ({' '.join(extra)})" if extra else "")
                   + (f" (preferences {prefs})" if prefs else ""))
             s = Session(base, binary, profile, extra, prefs)
@@ -702,8 +975,8 @@ def main(argv):
                     pass
                 if not wait_for_exit(profile):
                     raise RuntimeError("the browser did not quit")
-        # Run 4: restart, then kill and restart.
-        print("-- run 4 (restart)")
+        # Restart, then kill and restart. (Run 4 in the text at the top.)
+        print("-- restart run")
         profile = profiles[3]
         try:
             s = start_and_attach(base, binary, profile)
