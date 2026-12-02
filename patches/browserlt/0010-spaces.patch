@@ -279,16 +279,76 @@
 # TabGroupSyncServiceFactory; BUILD.gn has two deps more. Chromium's CHECK is
 # unchanged. For what happens to a tab in the wrong storage see patch 0014
 # (MoveMisplacedTabs() is now ReopenMisplacedTabs()).
+# 2026-12-02, saved tab groups. The owner saw the chips "Test Test Personal
+# Personal Test" on the saved tab groups bar. Chromium saves every tab group
+# in TabGroupSyncService, the Spaces' groups too. Session restore connects a
+# restored group to its saved group again, so a normal restart adds none
+# (measured: two Spaces, four starts, two saved groups throughout). A start
+# that restores nothing (after a crash: the browser offers "Restore" and the
+# Spaces come up without tabs) leaves the old saved groups behind, closed, and
+# showing a Space again gives it a new group, saved under a new id: 2, 4, 6,
+# 8, 10 saved groups over five kill-and-start rounds, every one pinned, so
+# every one a chip. Closing a Space's last tab and deleting a Space remove its
+# saved group (Chromium does that). Now each Space remembers the id of its
+# group's saved group ("saved_group" in browserlt.spaces.list); when its group
+# is saved under another id, the one it remembered goes on its list of old
+# ones ("old_saved_groups") and is unpinned at once (no chip), if it is
+# closed (one that still has a tab group, in another window, is not listed).
+# The old ones that are still closed are removed once, in a start whose last
+# run Chromium counts as ended normally (ExitTypeService::
+# GetLastSessionExitType() == kClean), after the sync service has started and
+# while no session restore runs (SessionRestore::IsRestoring()); an old one
+# that has a tab group again comes off the list (DropOldSavedGroups(): posted
+# when the service reports a group added or connected, when it has started,
+# and when a session restore is done).
+# Why so late: after a crash Chromium keeps the crashed session restorable,
+# across further starts and normal quits, until the person takes note of the
+# crash (ExitTypeService), and its "Restore" can run after the Spaces were
+# shown again. A restored group whose saved group is gone is closed by
+# Chromium (session_restore.cc ProcessSavedGroup -> TabGroupSyncServiceImpl::
+# ConnectLocalTabGroup -> OnTabGroupRemoved). The first version of this
+# removed at once, and run 9 of the test lost the restored tabs that way; a
+# second one removed at the next start, and the restore of a session from two
+# starts before still lost them. When the last run counts as ended normally
+# nothing offers an older session any more. A startup restore can wait for
+# its session file in a nested run loop (session_restore.cc) and ask to
+# connect its groups only after the service started, so the pass waits until
+# no restore runs; and an id whose group was open when it was replaced is
+# never listed, so no session can refer to a listed id. A saved group that was never a Space's
+# is never touched. Removal goes through TabGroupSyncService, which would also
+# delete it from the account if sync were ever turned on (ungoogled-chromium
+# has none).
+# Not done, on purpose: keeping the Spaces' groups out of the service. Each
+# start would save them again (session restore saves a restored group that
+# has no saved id), and a restored group whose saved id is gone is closed by
+# Chromium when it connects (TabGroupSyncServiceImpl::ConnectLocalTabGroup).
+# Duplicates made before this change stay, closed (chips in a window without
+# Spaces, entries in the saved groups menu): nothing tells which of them were
+# a Space's. Patch 0014 does not use the service.
+# Debug page: "saved_groups" (id, title, open, pinned and number of tabs of
+# each saved tab group), "stored_spaces" (browserlt.spaces.list as stored),
+# "last_exit_clean" (ExitTypeService), and the action ?group=<n> (tab n, not
+# pinned, into a new group of its own, for runs 7 to 9 of
+# tests/spaces/spaces_macos.py; like the other actions it is open to any app
+# that can open a chrome:// address).
+# Verified 2026-12-02 (out/Default build): tests/spaces/spaces_macos.py run 9
+# (before the fix: 2 -> 4 -> 6 saved groups, and a restore after showing the
+# Spaces lost the restored tabs; after: the old ones unpinned at once, the
+# restore keeps its tabs, nothing removed while the crash is not taken note
+# of, the old ones gone at the start after it is; the user's own saved group
+# stays throughout), storage_macos.py and command_bar_macos.py pass.
 --- /dev/null
 +++ b/chrome/browser/browserlt/spaces/BUILD.gn
-@@ -0,0 +1,72 @@
+@@ -0,0 +1,74 @@
 +# This Source Code Form is subject to the terms of the Mozilla Public
 +# License, v. 2.0. If a copy of the MPL was not distributed with this
 +# file, You can obtain one at https://mozilla.org/MPL/2.0/.
 +
 +# Spaces: a Space is a tab group, showing a Space is focus mode for it. Not a
-+# leaf: it uses the tab strip, so only targets above //chrome/browser/ui may
-+# depend on it.
++# leaf: it uses the tab strip. Targets above //chrome/browser/ui may depend on
++# it, and three under it do (ui/views/tabs/common, ui/views/bookmarks,
++# ui/bookmarks; patch 0013): so this target must never depend on any of those
++# three.
 +source_set("spaces") {
 +  sources = [
 +    "space_service.cc",
@@ -356,7 +416,7 @@
 +}
 --- /dev/null
 +++ b/chrome/browser/browserlt/spaces/space_service.cc
-@@ -0,0 +1,1163 @@
+@@ -0,0 +1,1288 @@
 +// This Source Code Form is subject to the terms of the Mozilla Public
 +// License, v. 2.0. If a copy of the MPL was not distributed with this
 +// file, You can obtain one at https://mozilla.org/MPL/2.0/.
@@ -380,12 +440,14 @@
 +#include "base/strings/stringprintf.h"
 +#include "base/strings/utf_string_conversions.h"
 +#include "base/task/sequenced_task_runner.h"
++#include "base/uuid.h"
 +#include "base/values.h"
 +#include "chrome/browser/browserlt/sidebar_style.h"
 +#include "chrome/browser/browserlt/spaces/space_service_factory.h"
 +#include "chrome/browser/browserlt/spaces/spaces_internals_source.h"
 +#include "chrome/browser/browserlt/storage/space_storage.h"
 +#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/sessions/exit_type_service.h"
 +#include "chrome/browser/sessions/session_restore.h"
 +#include "chrome/browser/tab_group_sync/tab_group_sync_service_factory.h"
 +#include "chrome/browser/ui/browser_tabstrip.h"
@@ -400,6 +462,7 @@
 +#include "chrome/common/webui_url_constants.h"
 +#include "components/performance_manager/public/decorators/page_live_state_decorator.h"
 +#include "components/prefs/pref_service.h"
++#include "components/saved_tab_groups/public/saved_tab_group.h"
 +#include "components/saved_tab_groups/public/tab_group_sync_service.h"
 +#include "components/tab_groups/tab_group_color.h"
 +#include "components/tab_groups/tab_group_visual_data.h"
@@ -544,6 +607,15 @@
 +
 +  // tab_groups::TabGroupSyncService::Observer:
 +  void OnInitialized() override { service_->OnTabGroupSyncReady(); }
++  void OnTabGroupAdded(const tab_groups::SavedTabGroup& group,
++                       tab_groups::TriggerSource source) override {
++    service_->ScheduleDropOldSavedGroups();
++  }
++  void OnTabGroupLocalIdChanged(
++      const base::Uuid& sync_id,
++      const std::optional<tab_groups::LocalTabGroupID>& local_id) override {
++    service_->ScheduleDropOldSavedGroups();
++  }
 +  void OnWillBeDestroyed() override { observation_.Reset(); }
 +
 + private:
@@ -748,6 +820,12 @@
 +
 +bool SpaceService::ShowsSpaces(const BrowserWindowInterface* window) const {
 +  return window_ && window_->window() == window;
++}
++
++bool SpaceService::IsSpaceGroup(const tab_groups::TabGroupId& group) const {
++  return std::ranges::any_of(spaces_, [&](const Space& space) {
++    return space.group == group && HasTabs(space);
++  });
 +}
 +
 +std::vector<std::string> SpaceService::GetStorages() const {
@@ -1099,8 +1177,91 @@
 +
 +void SpaceService::OnTabGroupSyncReady() {
 +  groups_may_change_ = true;
++  // DropOldSavedGroups() uses this once no session restore runs.
++  remove_old_saved_groups_ = ExitTypeService::GetLastSessionExitType(
++                                 profile_) == ExitType::kClean;
 +  // The restored groups are connected now; do what waited for that.
 +  ScheduleReconcile();
++  ScheduleDropOldSavedGroups();
++}
++
++void SpaceService::ScheduleDropOldSavedGroups() {
++  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++      FROM_HERE, base::BindOnce(&SpaceService::DropOldSavedGroups,
++                                weak_factory_.GetWeakPtr()));
++}
++
++void SpaceService::DropOldSavedGroups() {
++  tab_groups::TabGroupSyncService* const sync =
++      tab_groups::TabGroupSyncServiceFactory::GetForProfile(profile_);
++  // No window is needed: the old ones are removed before the Spaces are
++  // shown again (HasTabs() is false without one).
++  if (!sync || !groups_may_change_) {
++    return;
++  }
++  // Only once, after the service started, when the last run ended normally,
++  // and not while session restore runs (its requests to connect the groups it
++  // restores may still come; OnSessionRestored() runs this again). See the
++  // header.
++  const bool remove =
++      remove_old_saved_groups_ && !SessionRestore::IsRestoring(profile_);
++  if (remove) {
++    remove_old_saved_groups_ = false;
++  }
++  bool changed = false;
++  for (const Space& space : spaces_) {
++    // The old ones: gone ones and ones that have a tab group again come off
++    // the list; the closed ones are removed when `remove`.
++    std::vector<std::string>& old_ids = stored_[space.id].old_saved_groups;
++    const size_t old_count = old_ids.size();
++    std::erase_if(old_ids, [&](const std::string& old_id) {
++      const base::Uuid old = base::Uuid::ParseLowercase(old_id);
++      const std::optional<tab_groups::SavedTabGroup> old_saved =
++          old.is_valid() ? sync->GetGroup(old) : std::nullopt;
++      if (!old_saved || old_saved->local_group_id().has_value()) {
++        return true;
++      }
++      if (remove) {
++        sync->RemoveGroup(old);
++        return true;
++      }
++      return false;
++    });
++    changed |= old_ids.size() != old_count;
++    if (!HasTabs(space)) {
++      continue;  // Keep what it remembers until it has a group again.
++    }
++    const std::optional<tab_groups::SavedTabGroup> saved =
++        sync->GetGroup(space.group);
++    if (!saved) {
++      continue;  // Not saved (yet).
++    }
++    const std::string id = saved->saved_guid().AsLowercaseString();
++    std::string& known = stored_[space.id].saved_group;
++    if (known == id) {
++      continue;
++    }
++    // A closed one is kept, off the bar, until a later start; see the
++    // header. One that still has a tab group (another window) is not listed:
++    // a session may restore that group.
++    if (const base::Uuid old = base::Uuid::ParseLowercase(known);
++        old.is_valid() &&
++        std::ranges::find(old_ids, known) == old_ids.end()) {
++      if (const std::optional<tab_groups::SavedTabGroup> old_saved =
++              sync->GetGroup(old);
++          old_saved && !old_saved->local_group_id().has_value()) {
++        old_ids.push_back(known);
++        if (old_saved->is_pinned()) {
++          sync->UpdateGroupPosition(old, /*is_pinned=*/false, std::nullopt);
++        }
++      }
++    }
++    known = id;
++    changed = true;
++  }
++  if (changed) {
++    Save();
++  }
 +}
 +
 +void SpaceService::ScheduleReconcile() {
@@ -1373,6 +1534,16 @@
 +    next_id_ = std::max(next_id_, *id + 1);
 +    Stored& stored = stored_[*id];
 +    stored.group_colour = dict->FindInt("group_colour").value_or(-1);
++    if (const std::string* const saved = dict->FindString("saved_group")) {
++      stored.saved_group = *saved;
++    }
++    if (const base::ListValue* const old = dict->FindList("old_saved_groups")) {
++      for (const base::Value& old_id : *old) {
++        if (old_id.is_string()) {
++          stored.old_saved_groups.push_back(old_id.GetString());
++        }
++      }
++    }
 +    if (const base::ListValue* const pins = dict->FindList("pins")) {
 +      for (const base::Value& pin : *pins) {
 +        if (pin.is_int() && pin.GetInt() >= 0) {
@@ -1391,6 +1562,8 @@
 +    // Without a window the tabs are not known: keep what was known last.
 +    if (tab_strip) {
 +      Stored stored;
++      stored.saved_group = stored_[space.id].saved_group;
++      stored.old_saved_groups = stored_[space.id].old_saved_groups;
 +      if (HasTabs(space)) {
 +        const TabGroup* const group =
 +            tab_strip->group_model()->GetTabGroup(space.group);
@@ -1423,6 +1596,12 @@
 +      pins.Append(pin);
 +    }
 +    dict.Set("pins", std::move(pins));
++    dict.Set("saved_group", stored.saved_group);
++    base::ListValue old_saved_groups;
++    for (const std::string& old_id : stored.old_saved_groups) {
++      old_saved_groups.Append(old_id);
++    }
++    dict.Set("old_saved_groups", std::move(old_saved_groups));
 +    list.Append(std::move(dict));
 +  }
 +  if (prefs->GetList(kSpacesListPref) != list) {
@@ -1441,6 +1620,12 @@
 +}
 +
 +void SpaceService::OnSessionRestored(Profile* profile, int tab_count) {
++  if (profile == profile_) {
++    // The restored groups are connected now (or their requests wait for the
++    // sync service); old saved groups may be removed. See
++    // DropOldSavedGroups().
++    ScheduleDropOldSavedGroups();
++  }
 +  if (profile != profile_ || window_ || !IsEnabled() ||
 +      !profile_->GetPrefs()->GetBoolean(kSpacesInUsePref)) {
 +    return;
@@ -1522,7 +1707,7 @@
 +}  // namespace browserlt
 --- /dev/null
 +++ b/chrome/browser/browserlt/spaces/space_service.h
-@@ -0,0 +1,316 @@
+@@ -0,0 +1,356 @@
 +// This Source Code Form is subject to the terms of the Mozilla Public
 +// License, v. 2.0. If a copy of the MPL was not distributed with this
 +// file, You can obtain one at https://mozilla.org/MPL/2.0/.
@@ -1572,7 +1757,10 @@
 +//    to find its tabs again after a
 +//    restart: "group_colour" (the tab group's colour, an integer) and "pins"
 +//    (the places, counted from the start of its group, of the pinned tabs
-+//    that were put away while the Space was not shown).
++//    that were put away while the Space was not shown), "saved_group"
++//    (the id of the saved tab group Chromium keeps for the Space's group) and
++//    "old_saved_groups" (ids it had before, removed at a later start after a
++//    normal quit; see DropOldSavedGroups()).
 +//  - kActiveSpacePref: the id of the Space that is shown.
 +//  - kSpacesInUsePref: true once a window shows Spaces.
 +inline constexpr char kSpacesListPref[] = "browserlt.spaces.list";
@@ -1687,6 +1875,8 @@
 +  // For the debug page and tests.
 +  // True once SwitchTo() has taken `window` into use.
 +  bool ShowsSpaces(const BrowserWindowInterface* window) const;
++  // True when `group` is the tab group of a Space (not one the user made).
++  bool IsSpaceGroup(const tab_groups::TabGroupId& group) const;
 +  // The tabs of Space `id`, in tab strip order.
 +  std::vector<tabs::TabInterface*> GetTabs(SpaceId id) const;
 +
@@ -1783,6 +1973,31 @@
 +  // or the profile has none. See groups_may_change_.
 +  void OnTabGroupSyncReady();
 +
++  // Chromium keeps a saved tab group (TabGroupSyncService) for every tab
++  // group, the Spaces' groups too, and keeps it, closed, when the group is
++  // gone without its tabs being closed (a start that restores nothing, after
++  // a crash). A Space shown again then gets a new group and with it a second
++  // saved group; every such start added one more per Space, each a chip on
++  // the saved tab groups bar ("Personal Personal Work Work"). So each Space
++  // remembers the saved group of its group, and when its group is saved under
++  // another id the one it remembered goes on its list of old ones and is
++  // unpinned (no chip); one that still has a tab group is not listed. The
++  // old ones that are still closed are removed once, in a start whose last
++  // run ended normally (then nothing offers to restore a crashed session),
++  // after the service has started and when no session restore runs
++  // (SessionRestore::IsRestoring(); a startup restore can wait for its file
++  // in a nested run loop and connect its groups after the service started,
++  // so OnSessionRestored() runs the pass again). After a crash the
++  // "Restore" offer can bring back the session from before (and, when the
++  // starts after it restored nothing, from several starts before), and
++  // Chromium closes a restored group whose saved group is gone
++  // (TabGroupSyncServiceImpl::ConnectLocalTabGroup). An old one that has a
++  // tab group again is taken off the list. A saved group that was never a
++  // Space's is never touched. Runs posted: the sync service reports changes
++  // from inside its own calls.
++  void ScheduleDropOldSavedGroups();
++  void DropOldSavedGroups();
++
 +  // Called (through Window) for every change of the tab strip. The model
 +  // must not be changed from inside its own notification, so the work is
 +  // done in Reconcile(), posted.
@@ -1821,8 +2036,18 @@
 +  struct Stored {
 +    int group_colour = -1;
 +    std::vector<int> pins;
++    // The id (lowercase) of the saved tab group of the Space's group, as
++    // DropOldSavedGroups() last saw it. Empty when not known.
++    std::string saved_group;
++    // Ids (lowercase) the Space's group was saved under before. See
++    // DropOldSavedGroups().
++    std::vector<std::string> old_saved_groups;
 +  };
 +  std::map<SpaceId, Stored> stored_;
++  // Set by OnTabGroupSyncReady() when the last run ended normally; the first
++  // DropOldSavedGroups() that runs while no session restore runs removes the
++  // closed old saved groups and clears it.
++  bool remove_old_saved_groups_ = false;
 +  base::CallbackListSubscription session_restored_;
 +  PrefChangeRegistrar pref_registrar_;
 +  base::RepeatingClosureList changed_callbacks_;
@@ -2146,7 +2371,7 @@
 +}  // namespace browserlt
 --- /dev/null
 +++ b/chrome/browser/browserlt/spaces/spaces_internals_source.cc
-@@ -0,0 +1,301 @@
+@@ -0,0 +1,346 @@
 +// This Source Code Form is subject to the terms of the Mozilla Public
 +// License, v. 2.0. If a copy of the MPL was not distributed with this
 +// file, You can obtain one at https://mozilla.org/MPL/2.0/.
@@ -2172,7 +2397,9 @@
 +#include "chrome/browser/profiles/profile.h"
 +#include "chrome/browser/resource_coordinator/lifecycle_unit_state.mojom-shared.h"
 +#include "chrome/browser/resource_coordinator/tab_lifecycle_unit_external.h"
++#include "chrome/browser/sessions/exit_type_service.h"
 +#include "chrome/browser/sessions/session_restore.h"
++#include "chrome/browser/tab_group_sync/tab_group_sync_service_factory.h"
 +#include "chrome/browser/ui/browser_commands.h"
 +#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 +#include "chrome/browser/ui/tabs/tab_enums.h"
@@ -2180,6 +2407,8 @@
 +#include "chrome/browser/ui/tabs/tab_strip_model.h"
 +#include "components/performance_manager/public/decorators/page_live_state_decorator.h"
 +#include "components/prefs/pref_service.h"
++#include "components/saved_tab_groups/public/saved_tab_group.h"
++#include "components/saved_tab_groups/public/tab_group_sync_service.h"
 +#include "components/tab_groups/tab_group_visual_data.h"
 +#include "components/tabs/public/tab_group.h"
 +#include "components/tabs/public/tab_interface.h"
@@ -2268,6 +2497,19 @@
 +      window->GetTabStripModel()->SetTabPinned(index, pin);
 +    }
 +    action.Set(pin ? "pinned" : "unpinned", valid);
++  } else if (net::GetValueForKeyInQuery(url, "group", &value)) {
++    // Puts tab <n> (not pinned; it may be in a group, a Space's too) into a
++    // new tab group, one the user made: for the checks that a user's group
++    // keeps Chromium's group header.
++    int index = -1;
++    const bool valid = window && base::StringToInt(value, &index) &&
++                       window->GetTabStripModel()->ContainsIndex(index) &&
++                       window->GetTabStripModel()->SupportsTabGroups() &&
++                       !window->GetTabStripModel()->IsTabPinned(index);
++    if (valid) {
++      window->GetTabStripModel()->AddToNewGroup({index});
++    }
++    action.Set("grouped", valid);
 +  } else if (net::GetValueForKeyInQuery(url, "command", &value)) {
 +    // Runs a command the way its key does. Only the commands that move
 +    // between Spaces: other apps can open this address.
@@ -2406,6 +2648,34 @@
 +      spaces.Append(std::move(dict));
 +    }
 +    answer.Set("spaces", std::move(spaces));
++
++    // The profile's saved tab groups (TabGroupSyncService), what the saved
++    // tab groups bar and its "everything" menu list: id, title, whether a
++    // tab group is open for it ("open"), whether it has a chip on the bar
++    // ("pinned"), and its number of tabs. Empty before the service has
++    // started; missing in a profile without it. With it, "stored_spaces":
++    // what browserlt.spaces.list holds (the Spaces' saved group ids), and
++    // "last_exit_clean": whether Chromium counts the last run as ended
++    // normally (ExitTypeService).
++    if (const tab_groups::TabGroupSyncService* const sync =
++            tab_groups::TabGroupSyncServiceFactory::GetForProfile(profile_)) {
++      base::ListValue saved;
++      for (const tab_groups::SavedTabGroup* group : sync->ReadAllGroups()) {
++        base::DictValue dict;
++        dict.Set("id", group->saved_guid().AsLowercaseString());
++        dict.Set("title", base::UTF16ToUTF8(group->title()));
++        dict.Set("open", group->local_group_id().has_value());
++        dict.Set("pinned", group->is_pinned());
++        dict.Set("tabs", static_cast<int>(group->saved_tabs().size()));
++        saved.Append(std::move(dict));
++      }
++      answer.Set("saved_groups", std::move(saved));
++      answer.Set("stored_spaces",
++                 profile_->GetPrefs()->GetList(kSpacesListPref).Clone());
++      answer.Set("last_exit_clean",
++                 ExitTypeService::GetLastSessionExitType(profile_) ==
++                     ExitType::kClean);
++    }
 +
 +    if (window) {
 +      // The window this page is in.

@@ -30,9 +30,10 @@
 # from the browser log): without this patch 1 at startup (exit 1); with it 0 (exit 0);
 # with the pref seeded true 1 (exit 0); the manual call started 1 in both builds.
 # Update requests on the network: 0 in every run (the ungoogled cuts above).
+# Lookalike warning (patch 0016): browserlt_prefs.cc also registers the warning's prefs (lookalike::RegisterProfilePrefs) and :browserlt depends on //chrome/browser/browserlt/lookalike:lookalike_prefs; those lines are in this patch's files, so they are here. chrome/browser/extensions:extensions also depends on lookalike_prefs (settings_private allowlists the two prefs), next to this patch's //chrome/browser/browserlt line, so it is here.
 --- /dev/null
 +++ b/chrome/browser/browserlt/BUILD.gn
-@@ -0,0 +1,17 @@
+@@ -0,0 +1,18 @@
 +# This Source Code Form is subject to the terms of the Mozilla Public
 +# License, v. 2.0. If a copy of the MPL was not distributed with this
 +# file, You can obtain one at https://mozilla.org/MPL/2.0/.
@@ -46,19 +47,21 @@
 +  ]
 +  deps = [
 +    "//base",
++    "//chrome/browser/browserlt/lookalike:lookalike_prefs",
 +    "//components/pref_registry",
 +    "//components/prefs",
 +  ]
 +}
 --- /dev/null
 +++ b/chrome/browser/browserlt/browserlt_prefs.cc
-@@ -0,0 +1,20 @@
+@@ -0,0 +1,22 @@
 +// This Source Code Form is subject to the terms of the Mozilla Public
 +// License, v. 2.0. If a copy of the MPL was not distributed with this
 +// file, You can obtain one at https://mozilla.org/MPL/2.0/.
 +
 +#include "chrome/browser/browserlt/browserlt_prefs.h"
 +
++#include "chrome/browser/browserlt/lookalike/lookalike_prefs.h"
 +#include "components/pref_registry/pref_registry_syncable.h"
 +#include "components/prefs/pref_service.h"
 +
@@ -66,6 +69,7 @@
 +
 +void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry) {
 +  registry->RegisterBooleanPref(prefs::kExtensionsAutoUpdate, false);
++  lookalike::RegisterProfilePrefs(registry);
 +}
 +
 +bool ExtensionAutoUpdateEnabled(const PrefService* prefs) {
@@ -116,11 +120,12 @@
 +#endif  // CHROME_BROWSER_BROWSERLT_BROWSERLT_PREFS_H_
 --- a/chrome/browser/extensions/BUILD.gn
 +++ b/chrome/browser/extensions/BUILD.gn
-@@ -509,6 +509,7 @@
+@@ -509,6 +509,8 @@
      "//chrome/browser/apps:user_type_filter",
      "//chrome/browser/bitmap_fetcher",
      "//chrome/browser/bookmarks",
 +    "//chrome/browser/browserlt",
++    "//chrome/browser/browserlt/lookalike:lookalike_prefs",
      "//chrome/browser/component_updater",
      "//chrome/browser/content_settings:content_settings_factory",
      "//chrome/browser/device_reauth",

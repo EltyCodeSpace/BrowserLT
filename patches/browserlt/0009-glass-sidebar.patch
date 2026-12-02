@@ -71,9 +71,10 @@
 # readability in light and dark mode). Nobody but the owner can see the window; this
 # is the owner check of plan 1b Task 2 Step 5. The numbers may change after it.
 # Command bar (plan 1c, patch 0015): the test host also runs //chrome/browser/browserlt/command_bar:rows_unittests; that line sits next to this patch's line, so it is here.
+# Lookalike warning (patch 0016): the test host also runs //chrome/browser/browserlt/lookalike:lookalike_unittests, next to this patch's line, so it is here; browserlt/BUILD.gn's hunk moved down one line for 0008's new dep.
 --- a/chrome/browser/browserlt/BUILD.gn
 +++ b/chrome/browser/browserlt/BUILD.gn
-@@ -15,3 +15,40 @@
+@@ -16,3 +16,40 @@
      "//components/prefs",
    ]
  }
@@ -459,12 +460,13 @@
    gfx::Size CalculatePreferredSize(
 --- a/chrome/services/reading_mode_metrics/BUILD.gn
 +++ b/chrome/services/reading_mode_metrics/BUILD.gn
-@@ -35,6 +35,8 @@
+@@ -35,6 +35,9 @@
      ":reading_mode_metrics_rust",
      "//base",
      "//base/test:run_all_unittests",
 +    "//chrome/browser/browserlt:sidebar_style_unittests",
 +    "//chrome/browser/browserlt/command_bar:rows_unittests",
++    "//chrome/browser/browserlt/lookalike:lookalike_unittests",
      "//base/test:test_support",
      "//testing/gmock",
      "//testing/gtest",

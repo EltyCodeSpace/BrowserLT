@@ -80,6 +80,48 @@ moves the tabs to Personal and Personal itself cannot be deleted.
 Run 6, fresh profile, --incognito: a private window has no Spaces. A page
 loads and the browser stays up (the sidebar paints without a Space service).
 
+Run 7, fresh profile, preference bookmark_bar.show_on_all_tabs set, so the
+bookmark bar (and in it the saved tab groups bar) is shown on every tab.
+Chromium's own tab group interface as the debug page finds it ("window"."ui".
+"chromium_views": per view class how many exist, are drawn, and can be
+reached by a screen reader or the keyboard). In the untouched window, a tab
+put into a group of its own (?group=) has a group header, reachable, and
+the saved tab groups bar is drawn. (The "Unfocus" button there is not
+checked: the debug page cannot put a group in focus mode in a window
+without Spaces.) After the first switch, in that same window: no
+group header, no unfocus button, nothing of them reachable, no saved tab
+groups bar, while the bookmark bar and the tabs (reachable) are still there.
+A tab of the shown Space put into a group of its own there (a group the user
+made) has a header again: one more header, set visible. A second window, which cannot show Spaces, still draws the saved tab groups
+bar.
+
+Run 8, fresh profile, default preferences: the bookmark bar on a new tab
+page. In the untouched window, with a saved tab group (a group of its own),
+Chromium shows the bookmark bar on the new tab page; in a window that shows
+Spaces it does not (the Spaces' groups are saved tab groups too, and would
+bring up an empty bar there).
+
+Run 9, fresh profile, the browser started by the test (as in run 4): saved
+tab groups do not pile up. Every Space's group is a saved tab group
+(TabGroupSyncService; the debug page lists them as "saved_groups"). After a
+kill the next start restores nothing, the Spaces have no tabs and their saved
+groups stay behind, closed; showing the Spaces again makes new groups, saved
+under new ids. Before the fix every such start added one saved group per
+Space (2, 4, 6, ...; each a chip on the bar). Now a Space's old saved group
+is unpinned at once (no chip) and removed, if still closed, at a start
+after a normal quit. A group the user makes in a second window is saved
+too. A normal restart keeps two, open. Kill 1 (the browser is left 20 s
+first, so that the next start offers "Restore" and restores nothing):
+showing the Spaces again gives each a new saved group, open and pinned; the
+old ones stay, closed and unpinned. Kill 2: the Spaces are shown again, and
+then the crashed session is restored (?restore=1): its pages come back (a
+restored group whose saved group is gone is closed by Chromium). A normal
+quit and a start: Chromium still counts the crash as not taken note of
+(nobody closed its bubble), so the old ones are still there. With the
+profile's exit type then set to "Normal" (what closing the bubble leads to;
+the test cannot click it), the next start leaves no Space's saved group
+closed, and the user's saved group is still there.
+
 Not covered: what anything looks like, real clicks and key presses, the
 context menu and the rename bubble as a person uses them, sleeping tabs
 (tests/spaces/sleeping_macos.py).
@@ -150,6 +192,7 @@ class Session:
 
     def __init__(self, base, binary, profile, extra_args=(), prefs=None, attach=None):
         self.base = base
+        self.port = attach
         if attach:
             # A browser that is running already, by its DevTools port.
             caps = {"capabilities": {"alwaysMatch": {"goog:chromeOptions": {
@@ -243,6 +286,13 @@ class Session:
 
     def quit(self):
         call("DELETE", self.url)
+
+    def all_urls(self):
+        """The address of every tab of the browser, from its DevTools port
+        (only for a browser that was attached to): nothing is activated."""
+        targets = json.loads(urllib.request.urlopen(
+            f"http://127.0.0.1:{self.port}/json/list", timeout=5).read())
+        return [t["url"] for t in targets if t.get("type") == "page"]
 
     def fresh_tab(self):
         """A new tab made without choosing one of the tabs that are there
@@ -762,6 +812,265 @@ def run_switcher(c, s, site):
             and {"/t1", "/w2", "/x1"} <= set(pages(space(st, "Personal"), site)), st)
 
 
+
+
+def chromium_views(st):
+    return st["window"]["ui"]["chromium_views"]
+
+
+def run_chromium_ui(c, s, site):
+    """Run 7."""
+    h0 = s.handles()[0]
+    hp = s.new_tab(h0)
+    s.go(hp, site + "/plain")
+    st = s.state(h0)
+    c.need("the debug page describes Chromium's views",
+           "chromium_views" in st["window"].get("ui", {}), st["window"].get("ui"))
+    # The debug tab itself goes into the group, so that it stays the active
+    # tab when the group is put in focus mode.
+    st = s.state(h0, "?group=0")
+    c.need("a tab is put into a group of its own", st["action"].get("grouped") is True, st["action"])
+    v = chromium_views(st)
+    c.check("untouched window: the group has its header, reachable",
+            v["TabGroupHeaderView"]["drawn"] == 1 and v["TabGroupHeaderView"]["focusable"] == 1, v)
+    c.check("untouched window: the bookmark bar and the saved tab groups bar are drawn",
+            v["BookmarkBarView"]["drawn"] == 1 and v["SavedTabGroupBar"]["drawn"] == 1, v)
+    c.check("untouched window: no unfocus button while no group is in focus mode",
+            v["TabGroupUnfocusButton"]["drawn"] == 0, v)
+    # Not checked: the unfocus button in a window without Spaces. Putting
+    # a group in focus mode from here (command IDC_FOCUS_NEXT_TAB_GROUP) did not
+    # leave it focused, so there is no reliable way to show that button.
+
+    st = s.state(h0, "?create=Work")
+    work = st["action"]["created"]
+    known = set(s.handles())
+    st = s.state(h0, f"?switch={work}")
+    c.need("switched to Work", st["action"]["switched"] is True, st)
+    hw = s.new_handle(known)
+    time.sleep(1)
+    st = s.state(hw)
+    v = chromium_views(st)
+    c.check("Spaces window: Work's group is in focus mode",
+            st["window"]["shows_spaces"] is True
+            and st["window"]["focused_group"] == space(st, "Work")["group"] != "", st["window"])
+    c.check("Spaces window: no group header and no unfocus button is drawn or reachable",
+            all(v[k]["drawn"] == 0 and v[k]["focusable"] == 0
+                for k in ("TabGroupHeaderView", "TabGroupUnfocusButton")), v)
+    c.check("Spaces window: the saved tab groups bar is gone, the bookmark bar is still there",
+            v["SavedTabGroupBar"]["drawn"] == 0 and v["BookmarkBarView"]["drawn"] == 1, v)
+    c.check("Spaces window: the shown Space's tabs are drawn and every one is reachable",
+            v["TabView"]["drawn"] == len(space(st, "Work")["tabs"])
+            and v["TabView"]["focusable"] == v["TabView"]["drawn"], (v["TabView"], space(st, "Work")))
+    c.check("Spaces window: the switcher is still there", st["window"]["ui"]["switcher"]["visible"] is True)
+
+    # A group the user makes inside the Spaces window keeps its header: only
+    # the Spaces' own groups lose theirs. Work gets a second tab, and the
+    # first one goes into a group of its own.
+    hw2 = s.new_tab(hw)
+    st = s.state(hw2)
+    before = chromium_views(st)["TabGroupHeaderView"]
+    index = next(i for i, t in enumerate(st["window"]["tabs"])
+                 if not t["active"] and t["group"] == space(st, "Work")["group"])
+    st = s.state(hw2, f"?group={index}")
+    c.need("a tab of Work is put into a group the user made",
+           st["action"].get("grouped") is True, st["action"])
+    time.sleep(1)
+    st = s.state(hw2)
+    v = chromium_views(st)
+    c.check("Spaces window: Work's group still has no header, the user's group has one",
+            st["window"]["shows_spaces"] is True
+            and v["TabGroupHeaderView"]["count"] == before["count"] + 1
+            and v["TabGroupHeaderView"]["visible"] == before["visible"] + 1,
+            (before, v["TabGroupHeaderView"]))
+    s.use(hw)                                 # the user's group's tab
+    st = s.peek()
+    v = chromium_views(st)
+    print(f"note user's group active: focused_group={st['window']['focused_group']!r} "
+          f"header={v['TabGroupHeaderView']} unfocus={v['TabGroupUnfocusButton']}")
+
+    h2w = call("POST", f"{s.url}/window/new", {"type": "window"})["handle"]
+    st = s.state(h2w)
+    v = chromium_views(st)
+    c.check("a second window (no Spaces) still draws the saved tab groups bar",
+            st["window"]["shows_spaces"] is False and v["SavedTabGroupBar"]["drawn"] == 1, v)
+    s.close(h2w)
+
+
+def run_ntp_bookmark_bar(c, s, site):
+    """Run 8."""
+    h0 = s.handles()[0]
+    st = s.state(h0, "?group=0")
+    c.need("the debug tab is put into a group of its own", st["action"].get("grouped") is True,
+           st["action"])
+    known = set(s.handles())
+    s.state(h0, "?newtab=1")                  # a new tab page, active; h0 stays chromedriver's tab
+    s.new_handle(known)
+    time.sleep(1)
+    st = s.peek()
+    c.check("untouched window, saved tab group, new tab page active: the bookmark bar is shown",
+            len(st.get("saved_groups", [])) == 1
+            and chromium_views(st)["BookmarkBarView"]["drawn"] == 1,
+            (st.get("saved_groups"), chromium_views(st)))
+    st = s.state(h0, "?create=Work")
+    work = st["action"]["created"]
+    known = set(s.handles())
+    s.state(h0, f"?switch={work}")            # Work's first tab is a new tab page, active
+    s.new_handle(known)
+    time.sleep(1)
+    st = s.peek()
+    c.check("Spaces window, new tab page active: no bookmark bar",
+            st["window"]["shows_spaces"] is True and st["window"]["active_space"] == work
+            and len(st.get("saved_groups", [])) >= 2
+            and chromium_views(st)["BookmarkBarView"]["drawn"] == 0,
+            (st["window"]["active_space"], st.get("saved_groups"), chromium_views(st)))
+
+
+def run_saved_groups(c, base, binary, profile, site):
+    """Run 9."""
+    def spaces_saved(st, is_open):
+        return sorted(g["title"] for g in st.get("saved_groups", [])
+                      if g["title"] in ("Personal", "Work") and g["open"] is is_open)
+
+    def pinned(st):
+        return sorted(g["title"] for g in st.get("saved_groups", [])
+                      if g["title"] in ("Personal", "Work") and g["pinned"])
+
+    def users_saved(st):
+        return [g for g in st.get("saved_groups", []) if g["title"] not in ("Personal", "Work")]
+
+    def show_spaces(s, hn, work, personal, page=None):
+        """Shows Work, then Personal. With `page`, Work (which has no tabs
+        then) gets that page in the tab made for it."""
+        known = set(s.handles())
+        s.state(hn, f"?switch={work}")
+        if page:
+            s.go(s.new_handle(known), site + page)
+        time.sleep(1)
+        s.state(s.fresh_tab(), f"?switch={personal}")
+        time.sleep(3)
+        return s.state(s.fresh_tab())
+
+    both = ["Personal", "Work"]
+    s = start_and_attach(base, binary, profile)
+    try:
+        h0 = s.handles()[0]
+        st = s.state(h0, "?create=Work")
+        work, personal = st["action"]["created"], st["spaces"][0]["id"]
+        st = show_spaces(s, h0, work, personal, "/w1")
+        c.check("every Space's group is a saved tab group, open",
+                spaces_saved(st, True) == both and spaces_saved(st, False) == [], st.get("saved_groups"))
+        # A group the user made, in a second window (which shows no Spaces).
+        hu = call("POST", f"{s.url}/window/new", {"type": "window"})["handle"]
+        st = s.state(hu, "?group=0")
+        c.need("a group the user made in a window without Spaces",
+               st["action"].get("grouped") is True and st["window"]["shows_spaces"] is False,
+               st["action"])
+        time.sleep(2)
+        st = s.state(hu)
+        c.check("the user's group is a saved tab group too, open",
+                [g["open"] for g in users_saved(st)] == [True], st.get("saved_groups"))
+        time.sleep(20)
+    finally:
+        stop_browser(profile)
+    s = start_and_attach(base, binary, profile)
+    try:
+        st = s.state(s.fresh_tab())
+        c.check("a normal quit and start keeps the same two, open, and the user's",
+                spaces_saved(st, True) == both and spaces_saved(st, False) == []
+                and len(users_saved(st)) == 1, st.get("saved_groups"))
+        time.sleep(20)                        # see the restart run
+    finally:
+        stop_browser(profile, "-KILL")
+
+    # Kill 1: nothing is restored; the Spaces shown again get new saved
+    # groups. The old ones stay, closed and unpinned (no chip): the "Restore"
+    # offer could still bring their groups back.
+    s = start_and_attach(base, binary, profile)
+    try:
+        hn = s.handles()[0]
+        st = s.state(hn)
+        c.need("start 1 after a kill: nothing restored, the saved groups left closed",
+               st["window"]["shows_spaces"] is False and spaces_saved(st, False) == both
+               and spaces_saved(st, True) == [], (st.get("saved_groups"), st["window"]))
+        st = show_spaces(s, hn, work, personal, "/r1")
+        c.check("start 1, Spaces shown again: one open saved group per Space; the old ones "
+                "kept, closed",
+                spaces_saved(st, True) == both and spaces_saved(st, False) == both,
+                st.get("saved_groups"))
+        c.check("start 1: only the open ones are pinned (chips on the bar)",
+                pinned(st) == both, st.get("saved_groups"))
+        time.sleep(20)
+    finally:
+        stop_browser(profile, "-KILL")
+
+    # Kill 2: still nothing removed (the last run did not end normally). The
+    # Spaces are shown, then the crashed session is restored: its tabs must
+    # come back (Chromium closes a restored group whose saved group is gone).
+    s = start_and_attach(base, binary, profile)
+    try:
+        hn = s.handles()[0]
+        st = s.state(hn)
+        c.need("start 2 after a kill: nothing restored",
+               st["window"]["shows_spaces"] is False, st["window"])
+        st = show_spaces(s, hn, work, personal)
+        c.check("start 2, Spaces shown again: one open saved group per Space, the old ones "
+                "of the two starts before kept, closed, and only the open ones pinned",
+                spaces_saved(st, True) == both and spaces_saved(st, False) == sorted(both + both)
+                and pinned(st) == both, st.get("saved_groups"))
+        st = s.state(s.fresh_tab(), "?restore=1")
+        c.check("start 2: the restore after the crash runs", st["action"].get("restore") is True,
+                st["action"])
+        time.sleep(5)
+        urls = s.all_urls()
+        c.check("start 2: the restore after the Spaces were shown brings back the crashed "
+                "session's pages (none closed by Chromium)",
+                any(u.endswith("/w1") or u.endswith("/r1") for u in urls), urls)
+        time.sleep(20)
+    finally:
+        stop_browser(profile)
+
+    # Until the person takes note of the crash (closes its bubble), Chromium
+    # keeps the crashed session restorable and records no normal quit, even
+    # after one (ExitTypeService), so nothing is removed yet.
+    s = start_and_attach(base, binary, profile)
+    try:
+        st = s.state(s.fresh_tab())
+        c.check("start 3, crash not yet taken note of: the old ones are still there, closed",
+                st.get("last_exit_clean") is False and len(spaces_saved(st, False)) >= 2,
+                (st.get("last_exit_clean"), st.get("saved_groups")))
+        time.sleep(5)
+    finally:
+        stop_browser(profile)
+    # The test cannot close the crash bubble; it writes down what closing it
+    # leads to: a run that ended normally ("profile.exit_type").
+    prefs_file = pathlib.Path(profile) / "Default" / "Preferences"
+    prefs_json = json.loads(prefs_file.read_text())
+    prefs_json.setdefault("profile", {})["exit_type"] = "Normal"
+    prefs_file.write_text(json.dumps(prefs_json))
+
+    # A start after a normal end: the closed old ones are removed now.
+    s = start_and_attach(base, binary, profile)
+    try:
+        urls = s.all_urls()
+        st = s.state(s.fresh_tab())
+        # This start restores the session of start 3, which restored start 2's
+        # (the restore after the crash turned saving on again): the Spaces'
+        # groups and the groups ?restore=1 brought back, all open. The listed
+        # old ids are those start 2 replaced, which no session refers to.
+        c.check("after a run counted as ended normally: the restored pages are back "
+                "(none closed by Chromium)", any(u.endswith("/w1") for u in urls), urls)
+        c.check("after a run counted as ended normally, the next start leaves no Space's saved group closed",
+                spaces_saved(st, False) == [] and spaces_saved(st, True) != [],
+                (st.get("saved_groups"), st.get("stored_spaces"), st.get("last_exit_clean")))
+        c.check("after a run counted as ended normally: no Space has an old saved group left "
+                "on its list", all(not sp.get("old_saved_groups") for sp in st.get("stored_spaces", [])),
+                st.get("stored_spaces"))
+        c.check("the user's saved group was never removed",
+                len(users_saved(st)) == 1, st.get("saved_groups"))
+    finally:
+        stop_browser(profile)
+
+
 def run_incognito(c, s, site):
     h0 = s.handles()[0]
     s.go(h0, site + "/private")
@@ -925,7 +1234,7 @@ def main(argv):
         return 2
 
     work = pathlib.Path(tempfile.mkdtemp(prefix="browserlt-spaces-"))
-    profiles = [work / f"profile{n}" for n in range(1, 7)]
+    profiles = [work / f"profile{n}" for n in range(1, 10)]
     driver_proc = None
     server = None
     c = Checks()
@@ -955,13 +1264,16 @@ def main(argv):
         base = f"http://127.0.0.1:{dport}"
 
         awake = {"browserlt.spaces.keep_pinned_tabs_awake": True}
-        for number, (profile, extra, prefs, run) in zip((1, 2, 3, 5, 6), (
+        bar = {"bookmark_bar.show_on_all_tabs": True}
+        for number, (profile, extra, prefs, run) in zip((1, 2, 3, 5, 6, 7, 8), (
                 (profiles[0], (), None, lambda s: run_spaces(c, s, app, profiles[0], site)),
                 (profiles[1], ("--disable-features=TabGroupsFocusing",), None,
                  lambda s: run_feature_off(c, s)),
                 (profiles[2], (), awake, lambda s: run_keep_awake(c, s, site)),
                 (profiles[4], (), None, lambda s: run_switcher(c, s, site)),
                 (profiles[5], ("--incognito",), None, lambda s: run_incognito(c, s, site)),
+                (profiles[6], (), bar, lambda s: run_chromium_ui(c, s, site)),
+                (profiles[7], (), None, lambda s: run_ntp_bookmark_bar(c, s, site)),
         )):
             print(f"-- run {number}" + (f" ({' '.join(extra)})" if extra else "")
                   + (f" (preferences {prefs})" if prefs else ""))
@@ -1007,6 +1319,11 @@ def main(argv):
                 check_restored(c, s, site, personal, work_id, personal, "after being killed")
             finally:
                 stop_browser(profile)
+        except Failed:
+            pass
+        print("-- run 9 (saved tab groups over kills and restarts)")
+        try:
+            run_saved_groups(c, base, binary, profiles[8], site)
         except Failed:
             pass
         print(f"spaces: {'PASS' if not c.failed else f'FAIL ({c.failed} checks)'}")

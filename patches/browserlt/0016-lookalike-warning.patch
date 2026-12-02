@@ -1,0 +1,2376 @@
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+#
+# Cyrillic lookalike warning: before a request to a host whose Cyrillic
+# letters imitate Latin ones (e.g. xn--pple-43d.com), the tab shows Chromium's
+# lookalike warning page instead. No request is made for the warned host until
+# the user picks "continue", also with "Preload pages" on (Settings >
+# Performance; off by default in LT), which preconnects and prefetches ahead
+# of navigations (see "Preloading" below). tests/lookalike/no_network_macos.py
+# checks this on the network log, with default prefs and with --preload: no
+# DNS lookup, request or connection names the host (typed in the command bar;
+# the one event that does, the local cookie store loading its key, never
+# leaves the machine).
+# New files in chrome/browser/browserlt/lookalike/:
+#  - lookalike_rule.{h,cc}: Mode, Verdict, CanonicalHost() (lowercase
+#    punycode, no trailing dot, no "www."), Judge(). Mode 1 (default) warns
+#    when the host has a letter of the spoof checker's lookalike set and the
+#    spoof check fails or it matches a top domain; mode 2 warns for every
+#    Cyrillic letter (Verdict::all_cyrillic_only marks hosts that warn only
+#    in mode 2); mode 0 never warns.
+#  - lookalike_prefs.{h,cc}: profile prefs browserlt.lookalike_warning.mode
+#    (int, default 1) and browserlt.lookalike_warning.allowed_sites (dict:
+#    canonical host -> Unicode form). Registered from browserlt_prefs.cc (that
+#    line and the BUILD.gn dep are in 0008).
+#  - lookalike_unittest.cc, lookalike_prefs_unittest.cc: hosted by
+#    reading_mode_metrics_unittests (the line is in 0009). Run:
+#      ninja -C out/Default reading_mode_metrics_unittests
+#      out/Default/reading_mode_metrics_unittests --gtest_filter='LtLookalike*'
+# Hooks in Chromium files:
+#  - chrome/browser/lookalikes/lookalike_url_navigation_throttle.{h,cc}: new
+#    MaybeWarnLt(url), run first in WillStartRequest (the URL) and
+#    WillRedirectRequest (the new URL). Judges the host with the profile's
+#    mode; a warned host that is not allowed gets
+#    CANCEL + ERR_BLOCKED_BY_CLIENT + the warning page HTML,
+#    associated with SecurityInterstitialTabHelper (as
+#    HttpsUpgradesNavigationThrottle does at these stages). Prerendered main
+#    frames are cancelled. Tab storage is set as in ShowInterstitial(); a
+#    reload of a redirect-hop warning after the host was allowed elsewhere
+#    clears it, so upstream's reload check does not request the hop twice.
+#    The upstream checks in WillProcessResponse are unchanged (they stop
+#    early without the Safety Tips proto, which this build never downloads).
+#  - new chrome/browser/lookalikes/lt_lookalike_controller_client.{h,cc}:
+#    Proceed() allows the warned host and opens the first URL of the
+#    redirect chain in the same tab, replacing the entry, with the first
+#    request's referrer and page transition (qualifiers stripped; a reload or
+#    form submission restarts as a link). The safe button opens the
+#    suggestion (upstream); without one it goes back in history, or opens the
+#    new tab page in place of the warning when the tab cannot go back.
+#    A reload of a warning shown at a redirect hop warns again, and its
+#    "continue" restarts from the first URL of the stored redirect chain.
+#  - new chrome/browser/lookalikes/lt_lookalike_allowlist.{h,cc}: mode and
+#    allowed sites as a profile sees them. Both are read from the original
+#    profile's prefs, so Settings changes apply to incognito at once;
+#    "continue" in incognito adds the host to an in-memory set that is user
+#    data of the incognito profile (never the prefs, never the disk).
+#  - new chrome/browser/lookalikes/lt_lookalike_blocking_page.{h,cc}: the
+#    upstream page with neutral wording ("This address uses Cyrillic
+#    letters") for hosts that warn only in mode 2.
+#  - new chrome/browser/lookalikes/lt_lookalike_bfcache_guard.{h,cc}: a tab
+#    observer, attached by MaybeWarnLt for punycode hosts, that makes every
+#    committed main-frame document of a host with a Cyrillic letter
+#    ineligible for the back/forward cache (reason kBrowserLtLookalikeHost,
+#    new in components/back_forward_cache/disabled_reason_id.h, with its
+#    cases in back_forward_cache_disable.cc and DevTools' page_handler.cc).
+#    A restore would skip the throttle, so a removed host or a stricter mode
+#    would not warn on Back. The exclusion applies in every mode, also mode
+#    0 (never), because the page may be restored after a switch to a
+#    stricter mode. Cost: Back and Forward reload pages on such hosts.
+#  - components/security_interstitials/core/browser/resources/
+#    interstitial_large.js: on the lookalike page only, the safe (primary)
+#    button gets focus and Escape picks it too; the proceed button keeps its
+#    clickjacking delay.
+#  - chrome/browser/lookalikes/BUILD.gn: the new files and their deps.
+# Preloading ("Preload pages" on): lt_lookalike::WouldWarn(profile, url) (in
+# lt_lookalike_allowlist) is the same verdict as MaybeWarnLt (mode, then the
+# allowed sites); every path below asks it before touching the network:
+#  - content/public/browser/preconnect_manager.h: new
+#    PreconnectManager::Delegate::IsPreconnectAllowedForUrl(url), default
+#    true. content/browser/preloading/preconnect/preconnect_manager_impl.cc
+#    asks it for every preresolve/preconnect job right before it starts (a
+#    refused job is dropped like a canceled one) and on the direct
+#    preconnect fast path.
+#  - chrome/browser/predictors/loading_predictor.{h,cc}: LoadingPredictor
+#    (the delegate) refuses hosts that would warn, so navigation start, the
+#    address bar, bookmarks, the New Tab page, link pointer-down, the page's
+#    own preconnect/dns-prefetch hints and learned redirect targets get no
+#    DNS lookup or connection. PrepareForPageLoad() also returns at once for
+#    such a URL (no disk-cache prewarm or service worker warm-up).
+#    chrome/browser/predictors/BUILD.gn: dep on //chrome/browser/lookalikes.
+#  - content/public/browser/content_browser_client.{h,cc}: new
+#    ShouldPreconnectNavigationToUrl(rfh, url), default
+#    ShouldPreconnectNavigation(rfh); content/browser/renderer_host/
+#    navigation_request.cc asks it for the navigation's own early
+#    preconnect (made when the request is created, before any throttle).
+#    chrome/browser/chrome_content_browser_client.{h,cc} answers false for
+#    a host that would warn.
+#  - chrome/browser/preloading/prefetch/prefetch_service/
+#    chrome_prefetch_service_delegate.cc (+ BUILD.gn dep):
+#    IsOriginOutsideRetryAfterWindow() answers false for such a host, so
+#    PrefetchService (speculation rules, bookmark bar and New Tab page
+#    prefetch) finds the URL, or a redirect to it, ineligible (kRetryAfter,
+#    no decoy) before the request.
+#  - lookalike_url_navigation_throttle.cc: a no-state prefetch (a hidden
+#    tab, where upstream adds no lookalike throttle) gets
+#    LtNoStatePrefetchThrottle, which cancels its main-frame navigation for
+#    such a host at start and at each redirect.
+#    Prerenders are cancelled by MaybeWarnLt (above).
+#  Not covered (out of scope): requests a page makes itself (fetch, img,
+#  iframes) and proxy auto-config scripts.
+# The hooks above run in LookalikeUrlNavigationThrottle's WillStartRequest and
+# WillRedirectRequest, before the request for the warned host exists; the
+# throttle's own checks in WillProcessResponse stay as they were.
+# Settings (Privacy and security, after the Security row):
+#  - chrome/browser/resources/settings/privacy_page/privacy_page.{html,ts}:
+#    block #ltLookalike (start icon privacy:warning, title heading level 3):
+#    radio group #ltLookalikeMode (values 1, 2, 0) on the mode pref, an
+#    out-of-range value shown as 1, and list #ltLookalikeSites of the allowed
+#    sites sorted by Unicode form (Unicode form, then the ASCII host, then a
+#    .lt-lookalike-remove button with data-host=<ascii host>; long hosts
+#    wrap), or "No sites yet." when empty.
+#  - chrome/browser/extensions/api/settings_private/prefs_util.cc: allowlists
+#    the two prefs (number, dictionary). The BUILD.gn dep is in 0008.
+#  - chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc:
+#    the block's strings, in AddPrivacyStrings().
+#  - new chrome/app/lookalike_warning_strings.grdp (English; the Settings
+#    block and the neutral warning); Dutch in
+#    chrome/app/resources/generated_resources_nl.xtb (four of the twelve
+#    messages, "Nooit", "Toegestane sites", "Verwijderen" and the remove
+#    button's accessible name "<site> verwijderen", already had a Dutch
+#    translation under the same ID, shared with upstream messages of the
+#    same English text). The <part> line and the .gritdeps line are in
+#    0013.
+#  - components/strings/components_strings_nl.xtb: the upstream message
+#    IDS_LOOKALIKE_URL_IGNORE (the warning's proceed button) is "Toch
+#    doorgaan" in Dutch instead of "Negeren"; the button continues to the
+#    warned site. Grit IDs come from the English text, so the other plain
+#    "Ignore" messages share this ID: the Safe Browsing password-reuse
+#    dialog's Ignore button and the page-info password warning button now
+#    also read "Toch doorgaan" (unreachable in LT, which has Safe Browsing
+#    off).
+--- a/chrome/app/resources/generated_resources_nl.xtb
++++ b/chrome/app/resources/generated_resources_nl.xtb
+@@ -1775,6 +1775,7 @@
+ <translation id="2357330829548294574"><ph name="USER_NAME" /> verwijderen</translation>
+ <translation id="2357343506242630761">Site toevoegen aan lijst met toegestane sites</translation>
+ <translation id="2358777858338503863">Klik om toe te staan op <ph name="ORIGIN" />:</translation>
++<translation id="235902686870142687">Elke Cyrillische letter</translation>
+ <translation id="2359345697448000899">Je kunt je extensies beheren door in het gereedschapsmenu te klikken op 'Extensies'.</translation>
+ <translation id="2359808026110333948">Doorgaan</translation>
+ <translation id="2360047907847684514">Geef je browser een boost met extensies en thema's</translation>
+@@ -2583,6 +2584,7 @@
+ <translation id="2958721676848865875">Waarschuwing over pakketextensie</translation>
+ <translation id="2959127025785722291">Er is iets misgegaan. De scan kan niet worden voltooid. Probeer het opnieuw.</translation>
+ <translation id="2959474507964749987">Dit versleutelde bestand is misschien een virus of malware.<ph name="LINE_BREAK" />Als je wilt checken of het bestand onveilig is, kun je het bestand en wachtwoord naar Google Safe Browsing sturen. Scans duren meestal een paar seconden.<ph name="LINE_BREAK" />Voeg het wachtwoord van het bestand toe om het bestand te scannen.</translation>
++<translation id="2960010825025718415">Waarschuwt voordat je een site opent waarvan het adres Cyrillische letters gebruikt die op Latijnse lijken.</translation>
+ <translation id="2960942820860729477">Vernieuwingssnelheid</translation>
+ <translation id="2960950037335552881">Scan deze code met je telefoon om onder andere je bookmarks en wachtwoorden onderweg te gebruiken</translation>
+ <translation id="2961040541145689181">Nieuw gesprek</translation>
+@@ -3264,6 +3266,7 @@
+ <translation id="3464145797867108663">Werkprofiel toevoegen</translation>
+ <translation id="3468298837301810372">Label</translation>
+ <translation id="3468999815377931311">Android-telefoon</translation>
++<translation id="3469883420924901622">Nog geen sites.</translation>
+ <translation id="3471687177769494956">Navigatiesnelkoppeling bewerken</translation>
+ <translation id="3472469028191701821">Opent in nieuw tabblad</translation>
+ <translation id="3474218480460386727">Gebruik 99 letters of minder voor nieuwe woorden</translation>
+@@ -4009,6 +4012,7 @@
+ <translation id="3987993985790029246">Link kopiëren</translation>
+ <translation id="3988124842897276887">Dit tabblad is gekoppeld aan een USB-apparaat</translation>
+ <translation id="3989635538409502728">Uitloggen</translation>
++<translation id="3990197321758882992">Letters die op Latijnse lijken</translation>
+ <translation id="399132041334931433">Tabbladen toevoegen aan nieuwe groep</translation>
+ <translation id="399179161741278232">Geïmporteerd</translation>
+ <translation id="3992008114154328194"><ph name="FILE_NAME" /> downloaden, <ph name="STATUS" /></translation>
+@@ -4589,6 +4593,7 @@
+ <translation id="4444512841222467874">Als er geen ruimte beschikbaar wordt gemaakt, kunnen gebruikers en gegevens automatisch worden verwijderd.</translation>
+ <translation id="4445446646109808714">Licentieovereenkomst voor eindgebruikers: <ph name="EULA_LINK" /></translation>
+ <translation id="4445505059498744265">Gesplitste weergave herstellen</translation>
++<translation id="444601190139365948">Nagemaakte adressen</translation>
+ <translation id="4446933390699670756">Gespiegeld</translation>
+ <translation id="4449247303975391730">Rechten beheren</translation>
+ <translation id="4452898361839215358">of selecteer PPD. <ph name="LINK_BEGIN" />Meer informatie<ph name="LINK_END" /></translation>
+@@ -4933,6 +4938,7 @@
+ <translation id="4729379213940929490">Updates over je taak krijgen</translation>
+ <translation id="4730254775893450875">Als dit aanstaat, worden gegevens opgeslagen in je Google-account en kun je ze op al je apparaten gebruiken. Staat dit uit, dan worden gegevens alleen opgeslagen op dit apparaat. Ga naar de <ph name="LINK_BEGIN" />Chrome OS-instellingen<ph name="LINK_END" /> voor de synchronisatieopties van Chrome OS.</translation>
+ <translation id="4730888769809690665">Meldingen toegestaan voor <ph name="SITE" /></translation>
++<translation id="473137084412946748">Waarschuwen bij</translation>
+ <translation id="4732799736617504962">De verbonden microfoon ondersteunt alleen ruisonderdrukking</translation>
+ <translation id="4733161265940833579"><ph name="BATTERY_PERCENTAGE" />% (links)</translation>
+ <translation id="4733793249294335256">Locatie</translation>
+@@ -7195,6 +7201,7 @@
+ <translation id="6499143127267478107">Host omzetten in proxyscript...</translation>
+ <translation id="650185290742160385">Drempelwaarde verlagen</translation>
+ <translation id="6503077044568424649">Meest bezocht</translation>
++<translation id="6503894755256282544">Dit adres gebruikt Cyrillische letters</translation>
+ <translation id="650457560773015827">Linkerknop</translation>
+ <translation id="6504601948739128893">Mogen geen lettertypen gebruiken die zijn geïnstalleerd op je apparaat</translation>
+ <translation id="6504611359718185067">Maak verbinding met internet om een printer toe te voegen</translation>
+@@ -9399,6 +9406,7 @@
+ <translation id="8151057139207656239">Buildgegevens gekopieerd</translation>
+ <translation id="815114315010033526">In plaats daarvan QR-code gebruiken</translation>
+ <translation id="8151638057146502721">Configureren</translation>
++<translation id="8152136431896414128">Je liet je waarschuwen bij elk adres met Cyrillische letters. Controleer of dit de site is die je wilde bezoeken.</translation>
+ <translation id="815347678407292813">Je locatie is via je IP-adres misschien nog steeds zichtbaar voor apps en websites</translation>
+ <translation id="8154790740888707867">Geen bestand</translation>
+ <translation id="8155214519979960765">Als je op dit apparaat weer wilt inloggen met een toegangssleutel, moet je laten verifiëren dat jij het bent. Heb je een andere inlogoptie, zoals een wachtwoord, dan kun je daarmee inloggen.</translation>
+--- a/chrome/browser/chrome_content_browser_client.cc
++++ b/chrome/browser/chrome_content_browser_client.cc
+@@ -114,6 +114,7 @@
+ #include "chrome/browser/language_detection/language_detection_model_service_factory.h"
+ #include "chrome/browser/lifetime/browser_shutdown.h"
+ #include "chrome/browser/loader/keep_alive_request_tracker.h"
++#include "chrome/browser/lookalikes/lt_lookalike_allowlist.h"
+ #include "chrome/browser/media/audio_service_util.h"
+ #include "chrome/browser/media/autoplay_policy_status_observer.h"
+ #include "chrome/browser/media/media_engagement_service.h"
+@@ -8815,6 +8816,20 @@
+          content::PreloadingEligibility::kEligible;
+ }
+ 
++// LT Browser: the navigation's own early preconnect runs before any
++// navigation throttle, so a host that would get the Cyrillic lookalike
++// warning is left out here.
++bool ChromeContentBrowserClient::ShouldPreconnectNavigationToUrl(
++    content::RenderFrameHost* render_frame_host,
++    const GURL& url) {
++  if (lt_lookalike::WouldWarn(
++          Profile::FromBrowserContext(render_frame_host->GetBrowserContext()),
++          url)) {
++    return false;
++  }
++  return ShouldPreconnectNavigation(render_frame_host);
++}
++
+ bool ChromeContentBrowserClient::ShouldDisableOriginAgentClusterDefault(
+     content::BrowserContext* browser_context) {
+   // The enterprise policy for kOriginAgentClusterDefaultEnabled defaults to
+--- a/chrome/browser/chrome_content_browser_client.h
++++ b/chrome/browser/chrome_content_browser_client.h
+@@ -1045,6 +1045,9 @@
+ 
+   bool ShouldPreconnectNavigation(
+       content::RenderFrameHost* render_frame_host) override;
++  bool ShouldPreconnectNavigationToUrl(
++      content::RenderFrameHost* render_frame_host,
++      const GURL& url) override;
+ 
+   bool ShouldDisableOriginAgentClusterDefault(
+       content::BrowserContext* browser_context) override;
+--- a/chrome/browser/extensions/api/settings_private/prefs_util.cc
++++ b/chrome/browser/extensions/api/settings_private/prefs_util.cc
+@@ -15,6 +15,7 @@
+ #include "chrome/browser/autofill/generated_find_and_fill_with_gemini_pref.h"
+ #include "chrome/browser/browser_process.h"
+ #include "chrome/browser/browser_process_platform_part.h"
++#include "chrome/browser/browserlt/lookalike/lookalike_prefs.h"
+ #include "chrome/browser/content_settings/generated_cookie_prefs.h"
+ #include "chrome/browser/content_settings/generated_javascript_optimizer_pref.h"
+ #include "chrome/browser/content_settings/generated_permission_prompting_behavior_pref.h"
+@@ -439,6 +440,11 @@
+   (*s_allowlist)[ash::prefs::kDnsOverHttpsTemplatesWithIdentifiers] =
+       settings_api::PrefType::kString;
+ #endif
++  // BrowserLT: the lookalike warning's block.
++  (*s_allowlist)[browserlt::lookalike::kModePref] =
++      settings_api::PrefType::kNumber;
++  (*s_allowlist)[browserlt::lookalike::kAllowedSitesPref] =
++      settings_api::PrefType::kDictionary;
+ 
+   // Privacy Guide
+   (*s_allowlist)[::prefs::kPrivacyGuideViewed] =
+--- a/chrome/browser/lookalikes/BUILD.gn
++++ b/chrome/browser/lookalikes/BUILD.gn
+@@ -12,12 +12,17 @@
+     "lookalike_url_service.h",
+     "lookalike_url_service_factory.h",
+     "lookalike_url_tab_storage.h",
++    "lt_lookalike_allowlist.h",
++    "lt_lookalike_bfcache_guard.h",
++    "lt_lookalike_blocking_page.h",
++    "lt_lookalike_controller_client.h",
+     "safety_tip_ui.h",
+     "safety_tip_ui_helper.h",
+     "safety_tip_web_contents_observer.h",
+   ]
+   public_deps = [
+     "//base",
++    "//chrome/browser/browserlt/lookalike:lookalike_rule",
+     "//chrome/browser/profiles:profile",
+     "//components/content_settings/core/browser",
+     "//components/keyed_service/core",
+@@ -46,18 +51,25 @@
+     "lookalike_url_service.cc",
+     "lookalike_url_service_factory.cc",
+     "lookalike_url_tab_storage.cc",
++    "lt_lookalike_allowlist.cc",
++    "lt_lookalike_bfcache_guard.cc",
++    "lt_lookalike_blocking_page.cc",
++    "lt_lookalike_controller_client.cc",
+     "safety_tip_ui_helper.cc",
+     "safety_tip_web_contents_observer.cc",
+   ]
+   deps = [
+     ":lookalikes",
++    "//chrome/app:generated_resources",
+     "//chrome/browser:browser_process",
++    "//chrome/browser/browserlt/lookalike:lookalike_prefs",
+     "//chrome/browser/content_settings:content_settings_factory",
+     "//chrome/browser/preloading/prefetch/no_state_prefetch",
+     "//chrome/browser/profiles:profile",
+     "//chrome/browser/safe_browsing",
+     "//chrome/common",
+     "//chrome/common:channel_info",
++    "//components/back_forward_cache",
+     "//components/lookalikes/core",
+     "//components/lookalikes/core:safety_tips",
+     "//components/no_state_prefetch/browser",
+--- a/chrome/browser/lookalikes/lookalike_url_navigation_throttle.cc
++++ b/chrome/browser/lookalikes/lookalike_url_navigation_throttle.cc
+@@ -21,11 +21,16 @@
+ #include "base/metrics/histogram_macros.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "base/time/time.h"
++#include "chrome/browser/browserlt/lookalike/lookalike_rule.h"
+ #include "chrome/browser/lookalikes/lookalike_url_blocking_page.h"
+ #include "chrome/browser/lookalikes/lookalike_url_controller_client.h"
+ #include "chrome/browser/lookalikes/lookalike_url_service.h"
+ #include "chrome/browser/lookalikes/lookalike_url_service_factory.h"
+ #include "chrome/browser/lookalikes/lookalike_url_tab_storage.h"
++#include "chrome/browser/lookalikes/lt_lookalike_allowlist.h"
++#include "chrome/browser/lookalikes/lt_lookalike_bfcache_guard.h"
++#include "chrome/browser/lookalikes/lt_lookalike_blocking_page.h"
++#include "chrome/browser/lookalikes/lt_lookalike_controller_client.h"
+ #include "chrome/browser/preloading/prefetch/no_state_prefetch/chrome_no_state_prefetch_contents_delegate.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/profiles/profile_selections.h"
+@@ -106,6 +111,29 @@
+   return true;
+ }
+ 
++// LT Browser: a no-state prefetch loads a page in a hidden tab, where no
++// warning is shown. Cancel it, before any request, for a host that would get
++// the Cyrillic lookalike warning ("Preload pages" on).
++class LtNoStatePrefetchThrottle : public content::NavigationThrottle {
++ public:
++  using content::NavigationThrottle::NavigationThrottle;
++
++  ThrottleCheckResult WillStartRequest() override { return Check(); }
++  ThrottleCheckResult WillRedirectRequest() override { return Check(); }
++  const char* GetNameForLogging() override {
++    return "LtNoStatePrefetchThrottle";
++  }
++
++ private:
++  ThrottleCheckResult Check() {
++    Profile* profile = Profile::FromBrowserContext(
++        navigation_handle()->GetWebContents()->GetBrowserContext());
++    return lt_lookalike::WouldWarn(profile, navigation_handle()->GetURL())
++               ? content::NavigationThrottle::CANCEL
++               : content::NavigationThrottle::PROCEED;
++  }
++};
++
+ }  // namespace
+ 
+ LookalikeUrlNavigationThrottle::LookalikeUrlNavigationThrottle(
+@@ -118,6 +146,19 @@
+ LookalikeUrlNavigationThrottle::~LookalikeUrlNavigationThrottle() = default;
+ 
+ ThrottleCheckResult LookalikeUrlNavigationThrottle::WillStartRequest() {
++  lt_initial_referrer_ =
++      content::Referrer(navigation_handle()->GetReferrer().url,
++                        navigation_handle()->GetReferrer().policy);
++  lt_initial_transition_ =
++      ui::PageTransitionFromInt(ui::PageTransitionStripQualifier(
++                                    navigation_handle()->GetPageTransition()) |
++                                (navigation_handle()->GetPageTransition() &
++                                 ui::PAGE_TRANSITION_FROM_ADDRESS_BAR));
++  ThrottleCheckResult lt_result = MaybeWarnLt(navigation_handle()->GetURL());
++  if (lt_result.action() != content::NavigationThrottle::PROCEED) {
++    return lt_result;
++  }
++
+   if (profile_->AsTestingProfile()) {
+     return content::NavigationThrottle::PROCEED;
+   }
+@@ -133,6 +174,11 @@
+ }
+ 
+ ThrottleCheckResult LookalikeUrlNavigationThrottle::WillRedirectRequest() {
++  ThrottleCheckResult lt_result = MaybeWarnLt(navigation_handle()->GetURL());
++  if (lt_result.action() != content::NavigationThrottle::PROCEED) {
++    return lt_result;
++  }
++
+   constexpr int kRedirectLookupCacheLimit = 2;
+   if (redirect_lookup_cache_checks_ < kRedirectLookupCacheLimit) {
+     redirect_lookup_cache_checks_++;
+@@ -141,6 +187,103 @@
+   return content::NavigationThrottle::PROCEED;
+ }
+ 
++ThrottleCheckResult LookalikeUrlNavigationThrottle::MaybeWarnLt(
++    const GURL& url) {
++  // As WillProcessResponse(): only lookalike unit tests use a testing profile.
++  if (!use_test_profile_ && profile_->AsTestingProfile()) {
++    return content::NavigationThrottle::PROCEED;
++  }
++
++  content::NavigationHandle* handle = navigation_handle();
++  content::WebContents* web_contents = handle->GetWebContents();
++  // Every Cyrillic host is in punycode here. Such a page must not come back
++  // from the back/forward cache without being judged again.
++  if (url.host().find("xn--") != std::string::npos) {
++    LtLookalikeBfcacheGuard::CreateForWebContents(web_contents);
++  }
++
++  // The mode and the allowed sites are read for every request, so a change in
++  // Settings applies to the next navigation (incognito included).
++  const browserlt::lookalike::Verdict verdict =
++      browserlt::lookalike::Judge(url, lt_lookalike::GetMode(profile_));
++  if (!verdict.warn) {
++    return content::NavigationThrottle::PROCEED;
++  }
++  LookalikeUrlTabStorage* tab_storage =
++      LookalikeUrlTabStorage::GetOrCreate(web_contents);
++  if (lt_lookalike::IsAllowed(profile_, verdict.host)) {
++    // A reload of a warning shown at a redirect hop, after the host was
++    // allowed elsewhere: let this request load the page. Without this,
++    // upstream's reload check in WillProcessResponse() would request the hop
++    // a second time.
++    if (handle->GetReloadType() != content::ReloadType::NONE &&
++        IsInterstitialReload(
++            url, tab_storage->GetInterstitialParams().redirect_chain)) {
++      tab_storage->ClearInterstitialParams();
++    }
++    return content::NavigationThrottle::PROCEED;
++  }
++
++  // Cancel the prerender to show the warning after activation, as
++  // CheckAndMaybeShowInterstitial() does.
++  if (handle->IsInPrerenderedMainFrame()) {
++    return content::NavigationThrottle::CANCEL;
++  }
++
++  // "Continue" restarts from the first URL of the redirect chain. A reload of
++  // a warning shown at a redirect hop starts at that hop, so its own chain has
++  // lost the first URL; take the chain and referrer stored for the warning
++  // being reloaded instead.
++  std::vector<GURL> redirect_chain = handle->GetRedirectChain();
++  content::Referrer restart_referrer = lt_initial_referrer_;
++  ui::PageTransition restart_transition = lt_initial_transition_;
++  const LookalikeUrlTabStorage::InterstitialParams stored =
++      tab_storage->GetInterstitialParams();
++  if (handle->GetReloadType() != content::ReloadType::NONE &&
++      IsInterstitialReload(url, stored.redirect_chain)) {
++    redirect_chain = stored.redirect_chain;
++    restart_referrer = stored.referrer;
++  }
++  // A reload (or a form submission, replayed as a GET) restarts as a link:
++  // the tab storage does not keep the original transition.
++  if (ui::PageTransitionCoreTypeIs(restart_transition,
++                                   ui::PAGE_TRANSITION_RELOAD) ||
++      ui::PageTransitionCoreTypeIs(restart_transition,
++                                   ui::PAGE_TRANSITION_FORM_SUBMIT)) {
++    restart_transition = ui::PAGE_TRANSITION_LINK;
++  }
++  const GURL first_url = redirect_chain[0];
++  const bool triggered_by_initial_url = url == first_url;
++  const LookalikeUrlMatchType match_type =
++      verdict.suggested_url.is_valid()
++          ? LookalikeUrlMatchType::kSkeletonMatchTop5k
++          : LookalikeUrlMatchType::kFailedSpoofChecks;
++
++  auto controller = std::make_unique<LtLookalikeControllerClient>(
++      web_contents, url, verdict.suggested_url, first_url, restart_referrer,
++      restart_transition);
++  auto blocking_page = std::make_unique<LtLookalikeBlockingPage>(
++      web_contents, verdict.suggested_url, url,
++      handle->GetNextPageUkmSourceId(), match_type, triggered_by_initial_url,
++      /*neutral=*/verdict.all_cyrillic_only, std::move(controller));
++
++  std::optional<std::string> error_page_contents =
++      blocking_page->GetHTMLContents();
++
++  security_interstitials::SecurityInterstitialTabHelper::AssociateBlockingPage(
++      handle, std::move(blocking_page));
++
++  // A reload of the warning page warns again because this function judges
++  // the reloaded URL again. The stored chain serves that reload's "continue"
++  // (above); a reload once the host is allowed clears it (also above). The
++  // referrer is the one the chain started with, the one "continue" restarts
++  // with.
++  tab_storage->OnLookalikeInterstitialShown(url, restart_referrer,
++                                            redirect_chain);
++  return ThrottleCheckResult(content::NavigationThrottle::CANCEL,
++                             net::ERR_BLOCKED_BY_CLIENT, error_page_contents);
++}
++
+ void LookalikeUrlNavigationThrottle::PrewarmLookalikeCheckAsync() {
+   constexpr base::TimeDelta kDelayBeforeTaskStart = base::Milliseconds(50);
+   if (lookup_timer_.IsRunning()) {
+@@ -329,6 +472,10 @@
+   content::WebContents* web_contents = navigation_handle.GetWebContents();
+   if (prerender::ChromeNoStatePrefetchContentsDelegate::FromWebContents(
+           web_contents)) {
++    if (navigation_handle.IsInOutermostMainFrame()) {
++      registry.AddThrottle(
++          std::make_unique<LtNoStatePrefetchThrottle>(registry));
++    }
+     return;
+   }
+ 
+--- a/chrome/browser/lookalikes/lookalike_url_navigation_throttle.h
++++ b/chrome/browser/lookalikes/lookalike_url_navigation_throttle.h
+@@ -16,7 +16,9 @@
+ #include "chrome/browser/lookalikes/lookalike_url_blocking_page.h"
+ #include "components/url_formatter/url_formatter.h"
+ #include "content/public/browser/navigation_throttle.h"
++#include "content/public/common/referrer.h"
+ #include "services/metrics/public/cpp/ukm_source_id.h"
++#include "ui/base/page_transition_types.h"
+ 
+ namespace content {
+ class NavigationThrottleRegistry;
+@@ -62,6 +64,12 @@
+   void SetUseTestProfileForTesting() { use_test_profile_ = true; }
+ 
+  private:
++  // LT Browser's Cyrillic lookalike warning. Judges `url` (the URL about to be
++  // requested) with the profile's mode and, for a host that warns and is not
++  // allowed, returns CANCEL with the warning page, before any request to it.
++  // Otherwise PROCEED.
++  ThrottleCheckResult MaybeWarnLt(const GURL& url);
++
+   // Performs synchronous top domain and engaged site checks on the navigated
+   // and redirected urls. Uses |engaged_sites| for the engaged site checks.
+   ThrottleCheckResult PerformChecks(
+@@ -121,6 +129,13 @@
+   raw_ptr<Profile> profile_;
+   bool use_test_profile_ = false;
+ 
++  // The referrer of the first request of this navigation, for restarting it
++  // from the warning page. The handle's referrer changes at each redirect.
++  content::Referrer lt_initial_referrer_;
++  // The page transition of this navigation without its qualifiers (e.g. no
++  // FORWARD_BACK), for the same restart.
++  ui::PageTransition lt_initial_transition_ = ui::PAGE_TRANSITION_LINK;
++
+   // Cached results from checking if a URL host is a lookalike. Also stores the
+   // match type and suggested url. The lifetime of |this| is scoped to a single
+   // navigation, which leaves the results of this check relatively fresh.
+--- a/chrome/browser/predictors/BUILD.gn
++++ b/chrome/browser/predictors/BUILD.gn
+@@ -94,6 +94,7 @@
+     "//chrome/browser:browser_features",
+     "//chrome/browser:browser_process",
+     "//chrome/browser/history",
++    "//chrome/browser/lookalikes",
+     "//chrome/browser/optimization_guide",
+     "//chrome/browser/preloading",
+     "//chrome/browser/preloading:prefs",
+--- a/chrome/browser/predictors/loading_predictor.cc
++++ b/chrome/browser/predictors/loading_predictor.cc
+@@ -11,6 +11,7 @@
+ #include "base/trace_event/trace_event.h"
+ #include "base/unguessable_token.h"
+ #include "build/build_config.h"
++#include "chrome/browser/lookalikes/lt_lookalike_allowlist.h"
+ #include "chrome/browser/predictors/lcp_critical_path_predictor/lcp_critical_path_predictor_util.h"
+ #include "chrome/browser/predictors/lcp_critical_path_predictor/prewarm_http_disk_cache_manager.h"
+ #include "chrome/browser/predictors/loading_data_collector.h"
+@@ -195,6 +196,13 @@
+   CHECK(!shutdown_);
+ 
+   TRACE_EVENT("loading", "LoadingPredictor::PrepareForPageLoad");
++
++  // LT Browser: nothing ahead of a page that would get the Cyrillic lookalike
++  // warning (the preconnects are also refused in
++  // IsPreconnectAllowedForUrl()).
++  if (lt_lookalike::WouldWarn(profile_, url)) {
++    return false;
++  }
+ 
+   // Prewarm disk cache before preconnecting network.
+   MaybePrewarmResources(initiator_origin, url);
+@@ -508,6 +516,14 @@
+   return IsPreconnectAllowed(profile_);
+ }
+ 
++// LT Browser: no DNS lookup or connection to a host that would get the
++// Cyrillic lookalike warning, before the user chooses. Every preconnect and
++// preresolve of this predictor's PreconnectManager comes here, whoever asked
++// for it (navigation start, address bar, links, the page's own hints).
++bool LoadingPredictor::IsPreconnectAllowedForUrl(const GURL& url) {
++  return !lt_lookalike::WouldWarn(profile_, url);
++}
++
+ void LoadingPredictor::PrefetchInitiated(const GURL& url,
+                                          const GURL& prefetch_url) {
+   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+--- a/chrome/browser/predictors/loading_predictor.h
++++ b/chrome/browser/predictors/loading_predictor.h
+@@ -120,6 +120,7 @@
+   void PreconnectFinished(
+       std::unique_ptr<content::PreconnectStats> stats) override;
+   bool IsPreconnectEnabled() override;
++  bool IsPreconnectAllowedForUrl(const GURL& url) override;
+ 
+   // PrefetchManager::Delegate:
+   void PrefetchInitiated(const GURL& url, const GURL& prefetch_url) override;
+--- a/chrome/browser/preloading/prefetch/prefetch_service/BUILD.gn
++++ b/chrome/browser/preloading/prefetch/prefetch_service/BUILD.gn
+@@ -25,6 +25,7 @@
+     ":prefetch_service",
+     "//chrome/browser/battery",
+     "//chrome/browser/data_saver",
++    "//chrome/browser/lookalikes",
+     "//chrome/browser/prefetch",
+     "//chrome/browser/preloading",
+     "//chrome/browser/preloading:prefs",
+--- a/chrome/browser/preloading/prefetch/prefetch_service/chrome_prefetch_service_delegate.cc
++++ b/chrome/browser/preloading/prefetch/prefetch_service/chrome_prefetch_service_delegate.cc
+@@ -6,6 +6,7 @@
+ 
+ #include "chrome/browser/battery/battery_saver.h"
+ #include "chrome/browser/data_saver/data_saver.h"
++#include "chrome/browser/lookalikes/lt_lookalike_allowlist.h"
+ #if BUILDFLAG(IS_ANDROID)
+ #include "chrome/browser/flags/android/chrome_feature_list.h"
+ #endif  // BUILDFLAG(IS_ANDROID)
+@@ -63,6 +64,13 @@
+ 
+ bool ChromePrefetchServiceDelegate::IsOriginOutsideRetryAfterWindow(
+     const GURL& url) {
++  // LT Browser: no prefetch (speculation rules, bookmark bar, New Tab page)
++  // of, or redirected to, a host that would get the Cyrillic lookalike
++  // warning. PrefetchService asks this for the URL and for every redirect
++  // before the request, and sends no decoy for this answer (kRetryAfter).
++  if (lt_lookalike::WouldWarn(profile_, url)) {
++    return false;
++  }
+   return origin_decider_->IsOriginOutsideRetryAfterWindow(url);
+ }
+ 
+--- a/chrome/browser/resources/settings/privacy_page/privacy_page.html
++++ b/chrome/browser/resources/settings/privacy_page/privacy_page.html
+@@ -28,6 +28,85 @@
+         sub-label="$i18n{securityPageDescription}"
+         @click="${this.onSecurityPageClick_}"
+         role-description="$i18n{subpageArrowRoleDescription}"></cr-link-row>
++    <!-- BrowserLT: the Cyrillic lookalike warning (patch 0016). -->
++    <div id="ltLookalike">
++      <style>
++        /* The start icon as in cr-link-row, so the title lines up with the
++           labels of the rows around it. */
++        #ltLookalikeIcon {
++          --iron-icon-fill-color: var(--cr-link-row-start-icon-color,
++              var(--google-grey-700));
++          display: flex;
++          flex-shrink: 0;
++          padding-inline-end: var(--cr-icon-button-margin-start);
++          width: var(--cr-link-row-icon-width, var(--cr-icon-size));
++        }
++        @media (prefers-color-scheme: dark) {
++          #ltLookalikeIcon {
++            --iron-icon-fill-color: var(--cr-link-row-start-icon-color,
++                var(--google-grey-500));
++          }
++        }
++        /* A long host wraps instead of pushing the remove button out. */
++        #ltLookalikeSites .start {
++          min-width: 0;
++          overflow-wrap: anywhere;
++        }
++      </style>
++      <div class="settings-box two-line">
++        <cr-icon id="ltLookalikeIcon" icon="privacy:warning"></cr-icon>
++        <div class="flex">
++          <div id="ltLookalikeTitle" role="heading" aria-level="3">$i18n{ltLookalikeTitle}</div>
++          <div class="secondary">$i18n{ltLookalikeDescription}</div>
++        </div>
++      </div>
++      <div class="settings-box continuation">
++        <div id="ltLookalikeModeLabel">$i18n{ltLookalikeModeLabel}</div>
++      </div>
++      <div class="list-frame">
++        <settings-radio-group id="ltLookalikeMode"
++            .pref="${this.getLtLookalikeModePref_()}" no-set-pref
++            @change="${this.onLtLookalikeModeChange_}"
++            group-aria-label="$i18n{ltLookalikeModeLabel}">
++          <controlled-radio-button class="list-item" name="1"
++              pref-key="browserlt.lookalike_warning.mode"
++              label="$i18n{ltLookalikeModeLookalike}">
++          </controlled-radio-button>
++          <controlled-radio-button class="list-item" name="2"
++              pref-key="browserlt.lookalike_warning.mode"
++              label="$i18n{ltLookalikeModeAllCyrillic}">
++          </controlled-radio-button>
++          <controlled-radio-button class="list-item" name="0"
++              pref-key="browserlt.lookalike_warning.mode"
++              label="$i18n{ltLookalikeModeNever}">
++          </controlled-radio-button>
++        </settings-radio-group>
++      </div>
++      <div class="settings-box continuation">
++        <div id="ltLookalikeSitesLabel">$i18n{ltLookalikeAllowedSites}</div>
++      </div>
++      <div id="ltLookalikeSites" class="list-frame" role="list"
++          aria-labelledby="ltLookalikeSitesLabel">
++        ${this.getLtLookalikeSites_().length === 0 ? html`
++          <div id="ltLookalikeNoSites" class="list-item secondary"
++              role="listitem">
++            $i18n{ltLookalikeNoSites}
++          </div>
++        ` : html`${this.getLtLookalikeSites_().map(site => html`
++          <div class="list-item two-line" role="listitem">
++            <div class="start">
++              <div class="lt-lookalike-display">${site.display}</div>
++              <div class="secondary lt-lookalike-host">${site.host}</div>
++            </div>
++            <cr-button class="lt-lookalike-remove" data-host="${site.host}"
++                aria-label="${this.i18n('ltLookalikeRemoveA11y', site.display)}"
++                @click="${this.onLtLookalikeRemoveClick_}">
++              $i18n{ltLookalikeRemove}
++            </cr-button>
++          </div>
++        `)}`}
++      </div>
++    </div>
+     <cr-link-row id="siteSettingsLinkRow" start-icon="privacy:page-info"
+         class="hr" label="$i18n{siteSettings}"
+         sub-label="$i18n{siteSettingsSublabel}"
+--- a/chrome/browser/resources/settings/privacy_page/privacy_page.ts
++++ b/chrome/browser/resources/settings/privacy_page/privacy_page.ts
+@@ -7,14 +7,19 @@
+  * 'settings-privacy-page' is the settings page containing privacy and
+  * security settings.
+  */
++import 'chrome://resources/cr_elements/cr_button/cr_button.js';
++import 'chrome://resources/cr_elements/cr_icon/cr_icon.js';
+ import 'chrome://resources/cr_elements/icons.html.js';
+ import 'chrome://resources/cr_elements/cr_link_row/cr_link_row.js';
+ import 'chrome://resources/cr_elements/cr_toast/cr_toast.js';
++import '../controls/controlled_radio_button.js';
++import '../controls/settings_radio_group.js';
+ import '../icons.html.js';
+ import '../privacy_icons.html.js';
+ import '../settings_page/settings_section.js';
+ import './privacy_guide/privacy_guide_dialog.js';
+ 
++import {PrefService} from '/shared/settings/prefs2/pref_service.js';
+ import {PrefServiceObserverMixinLit} from '/shared/settings/prefs2/pref_service_observer_mixin_lit.js';
+ import {getCss as getCrHiddenStyleCss} from 'chrome://resources/cr_elements/cr_hidden_style_lit.css.js';
+ import type {CrLinkRowElement} from 'chrome://resources/cr_elements/cr_link_row/cr_link_row.js';
+@@ -25,6 +30,7 @@
+ import {focusWithoutInk} from 'chrome://resources/js/focus_without_ink.js';
+ import {CrLitElement} from 'chrome://resources/lit/v3_0/lit.rollup.js';
+ 
++import type {SettingsRadioGroupElement} from '../controls/settings_radio_group.js';
+ import {loadTimeData} from '../i18n_setup.js';
+ import type {MetricsBrowserProxy} from '../metrics_browser_proxy.js';
+ import {MetricsBrowserProxyImpl, PrivacyGuideInteractions} from '../metrics_browser_proxy.js';
+@@ -48,6 +54,21 @@
+   };
+ }
+ 
++// BrowserLT: the lookalike warning's allowed sites, a dictionary from the
++// canonical ASCII host (punycode) to its Unicode form.
++const LT_LOOKALIKE_ALLOWED_SITES_PREF =
++    'browserlt.lookalike_warning.allowed_sites';
++// BrowserLT: the lookalike warning's mode: 0 never, 1 lookalike letters (the
++// default), 2 every Cyrillic letter. The browser reads any other value as 1.
++const LT_LOOKALIKE_MODE_PREF = 'browserlt.lookalike_warning.mode';
++const LT_LOOKALIKE_MODES = [0, 1, 2];
++const LT_LOOKALIKE_DEFAULT_MODE = 1;
++
++interface LtLookalikeSite {
++  host: string;
++  display: string;
++}
++
+ const SettingsPrivacyPageElementBase =
+     PrivacyGuideAvailabilityMixinLit(SettingsViewMixinLit(
+         I18nMixinLit(PrefServiceObserverMixinLit(CrLitElement))));
+@@ -83,6 +104,9 @@
+       showUniversalOptOutSettings_: {type: Boolean},
+ 
+       cookieControlsModePref_: {type: Object},
++
++      ltLookalikeSitesPref_: {type: Object},
++      ltLookalikeModePref_: {type: Object},
+     };
+   }
+ 
+@@ -93,6 +117,15 @@
+       loadTimeData.getBoolean('showUniversalOptOutSettings');
+   private accessor cookieControlsModePref_:
+       chrome.settingsPrivate.PrefObject<CookieControlsMode>|undefined;
++  private accessor ltLookalikeSitesPref_:
++      chrome.settingsPrivate.PrefObject<Record<string, string>>|undefined;
++  private accessor ltLookalikeModePref_:
++      chrome.settingsPrivate.PrefObject<number>|undefined;
++  // What the mode's radio group shows: the mode pref with an out-of-range
++  // value read as the default, made again only when the pref changes.
++  private ltLookalikeModeShown_?: chrome.settingsPrivate.PrefObject<number>;
++  private ltLookalikeModeShownFrom_?:
++      chrome.settingsPrivate.PrefObject<number>;
+ 
+   private shouldShowDbdDeletionConfirmationToast_: boolean = false;
+   private metricsBrowserProxy_: MetricsBrowserProxy =
+@@ -102,6 +135,8 @@
+     super.connectedCallback();
+ 
+     this.mirrorPref('profile.cookie_controls_mode', 'cookieControlsModePref_');
++    this.mirrorPref(LT_LOOKALIKE_ALLOWED_SITES_PREF, 'ltLookalikeSitesPref_');
++    this.mirrorPref(LT_LOOKALIKE_MODE_PREF, 'ltLookalikeModePref_');
+   }
+ 
+   override currentRouteChanged(newRoute: Route, oldRoute?: Route) {
+@@ -203,9 +238,54 @@
+         return this.i18n('thirdPartyCookiesLinkRowSublabelDisabled');
+       default:
+         assertNotReached();
++    }
++  }
++
++  protected getLtLookalikeSites_(): LtLookalikeSite[] {
++    const sites = this.ltLookalikeSitesPref_?.value || {};
++    // In the order a reader expects: by the Unicode form, then by host.
++    return Object.keys(sites)
++        .map(host => ({host, display: sites[host] || host}))
++        .sort(
++            (a, b) => a.display.localeCompare(b.display) ||
++                (a.host < b.host ? -1 : a.host > b.host ? 1 : 0));
++  }
++
++  protected getLtLookalikeModePref_():
++      chrome.settingsPrivate.PrefObject<number> {
++    const pref = this.ltLookalikeModePref_;
++    if (!this.ltLookalikeModeShown_ || this.ltLookalikeModeShownFrom_ !== pref) {
++      const value = pref && LT_LOOKALIKE_MODES.includes(pref.value) ?
++          pref.value :
++          LT_LOOKALIKE_DEFAULT_MODE;
++      this.ltLookalikeModeShown_ = {
++        key: LT_LOOKALIKE_MODE_PREF,
++        type: chrome.settingsPrivate.PrefType.NUMBER,
++        ...pref,
++        value,
++      };
++      this.ltLookalikeModeShownFrom_ = pref;
+     }
++    return this.ltLookalikeModeShown_;
+   }
+ 
++  protected onLtLookalikeModeChange_() {
++    const group = this.shadowRoot.querySelector<SettingsRadioGroupElement>(
++        '#ltLookalikeMode');
++    assert(group);
++    const mode = Number(group.selected);
++    if (LT_LOOKALIKE_MODES.includes(mode)) {
++      PrefService.getInstance().setPrefValue(LT_LOOKALIKE_MODE_PREF, mode);
++    }
++  }
++
++  protected onLtLookalikeRemoveClick_(e: Event) {
++    const host = (e.currentTarget as HTMLElement).dataset['host'];
++    assert(host);
++    PrefService.getInstance().deletePrefDictEntry(
++        LT_LOOKALIKE_ALLOWED_SITES_PREF, host);
++  }
++
+   protected onBrowsingDataDeleted_(
+       e: CustomEvent<{deletionConfirmationText: string}>) {
+     this.dbdDeletionConfirmationToastLabel_ = e.detail.deletionConfirmationText;
+--- a/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
++++ b/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
+@@ -2596,6 +2596,18 @@
+       {"siteSettingsSublabel", IDS_SETTINGS_PERMISSIONS_DESCRIPTION},
+       {"securityPageTitle", IDS_SETTINGS_SECURITY},
+       {"securityPageDescription", IDS_SETTINGS_SECURITY_DESCRIPTION},
++      // BrowserLT: the lookalike warning's block.
++      {"ltLookalikeTitle", IDS_LT_LOOKALIKE_SETTINGS_TITLE},
++      {"ltLookalikeDescription", IDS_LT_LOOKALIKE_SETTINGS_DESCRIPTION},
++      {"ltLookalikeModeLabel", IDS_LT_LOOKALIKE_SETTINGS_MODE_LABEL},
++      {"ltLookalikeModeLookalike", IDS_LT_LOOKALIKE_SETTINGS_MODE_LOOKALIKE},
++      {"ltLookalikeModeAllCyrillic",
++       IDS_LT_LOOKALIKE_SETTINGS_MODE_ALL_CYRILLIC},
++      {"ltLookalikeModeNever", IDS_LT_LOOKALIKE_SETTINGS_MODE_NEVER},
++      {"ltLookalikeAllowedSites", IDS_LT_LOOKALIKE_SETTINGS_ALLOWED_SITES},
++      {"ltLookalikeNoSites", IDS_LT_LOOKALIKE_SETTINGS_NO_SITES},
++      {"ltLookalikeRemove", IDS_LT_LOOKALIKE_SETTINGS_REMOVE},
++      {"ltLookalikeRemoveA11y", IDS_LT_LOOKALIKE_SETTINGS_REMOVE_A11Y},
+       {"advancedProtectionProgramTitle",
+        IDS_SETTINGS_ADVANCED_PROTECTION_PROGRAM},
+       {"advancedProtectionProgramDesc",
+--- a/components/back_forward_cache/back_forward_cache_disable.cc
++++ b/components/back_forward_cache/back_forward_cache_disable.cc
+@@ -45,6 +45,8 @@
+       return "ExtensionFrame";
+     case DisabledReasonId::kPrivilegedWebContents:
+       return "PrivilegedWebContents";
++    case DisabledReasonId::kBrowserLtLookalikeHost:
++      return "BrowserLtLookalikeHost";
+   }
+ }
+ 
+--- a/components/back_forward_cache/disabled_reason_id.h
++++ b/components/back_forward_cache/disabled_reason_id.h
+@@ -60,6 +60,13 @@
+   // navigation and would skip the navigation gauntlet (throttles, process
+   // isolation). Not fixable by design; privileged content always reloads.
+   kPrivilegedWebContents = 19,
++  // BrowserLT: a main frame document of a host with a Cyrillic letter. The
++  // lookalike warning judges a host when a navigation starts, and a page
++  // restored from the cache would skip that: after the user removed the host
++  // from the allowed sites, or chose a stricter mode, it would come back
++  // without the warning. Not fixable by design. A high value, so that new
++  // upstream reasons never take it.
++  kBrowserLtLookalikeHost = 1000,
+   // New reasons should be accompanied by a comment as to why BackForwardCache
+   // cannot be used in this case and a link to a bug to fix that if it is
+   // fixable.
+--- a/components/security_interstitials/core/browser/resources/interstitial_large.js
++++ b/components/security_interstitials/core/browser/resources/interstitial_large.js
+@@ -190,6 +190,18 @@
+         sendCommand(SecurityInterstitialCommandId.CMD_DONT_PROCEED);
+       });
+     }
++
++    // BrowserLT: the safe choice is the default. The primary button has
++    // focus, so Enter picks it, and Escape picks it too. The proceed button
++    // keeps its clickjacking delay.
++    primaryButton.focus();
++    let escapeHandled = false;
++    document.addEventListener('keydown', function(event) {
++      if (event.key === 'Escape' && !event.repeat && !escapeHandled) {
++        escapeHandled = true;
++        sendCommand(SecurityInterstitialCommandId.CMD_DONT_PROCEED);
++      }
++    });
+   }
+ 
+   if (overridable) {
+--- a/components/strings/components_strings_nl.xtb
++++ b/components/strings/components_strings_nl.xtb
+@@ -4731,7 +4731,7 @@
+ <translation id="9004367719664099443">VR-sessie is bezig</translation>
+ <translation id="9005998258318286617">Kan pdf-document niet laden</translation>
+ <translation id="900686221526305417">Voertuig beveiligd toevoegen</translation>
+-<translation id="9008201768610948239">Negeren</translation>
++<translation id="9008201768610948239">Toch doorgaan</translation>
+ <translation id="9010187979699879769">Maak een studieplanning voor me</translation>
+ <translation id="9011281744469077577">{COUNT,plural, =0{Geen}=1{Van 1 site}other{Van # sites}}</translation>
+ <translation id="9018120810758822233">Geef je beveiligingscode voor <ph name="CREDIT_CARD" /> op</translation>
+--- a/content/browser/devtools/protocol/page_handler.cc
++++ b/content/browser/devtools/protocol/page_handler.cc
+@@ -2525,6 +2525,9 @@
+         case back_forward_cache::DisabledReasonId::kPrivilegedWebContents:
+           return Page::BackForwardCacheNotRestoredReasonEnum::
+               EmbedderPrivilegedWebContents;
++        // BrowserLT: no protocol value of its own.
++        case back_forward_cache::DisabledReasonId::kBrowserLtLookalikeHost:
++          return Page::BackForwardCacheNotRestoredReasonEnum::Unknown;
+       }
+   }
+ }
+--- a/content/browser/preloading/preconnect/preconnect_manager_impl.cc
++++ b/content/browser/preloading/preconnect/preconnect_manager_impl.cc
+@@ -235,6 +235,10 @@
+ 
+   if (base::FeatureList::IsEnabled(
+           features::kPreconnectManagerDirectFastPath)) {
++    // LT Browser: as in TryToLaunchPreresolveJobs().
++    if (!delegate_->IsPreconnectAllowedForUrl(url)) {
++      return;
++    }
+     PreconnectUrl(url.DeprecatedGetOriginAsURL(), /*num_sockets=*/1,
+                   allow_credentials, network_anonymization_key,
+                   traffic_annotation, storage_partition_config,
+@@ -359,7 +363,9 @@
+ 
+     PreresolveInfo* info = job->info;
+ 
+-    if (!(info && info->was_canceled)) {
++    // LT Browser: a job the delegate refuses is dropped like a canceled one.
++    if (!(info && info->was_canceled) &&
++        (!delegate_ || delegate_->IsPreconnectAllowedForUrl(job->url))) {
+       // This is used to avoid issuing DNS requests when a fixed proxy
+       // configuration is in place, which improves efficiency, and is also
+       // important if the unproxied DNS may contain incorrect entries.
+--- a/content/browser/renderer_host/navigation_request.cc
++++ b/content/browser/renderer_host/navigation_request.cc
+@@ -2165,8 +2165,8 @@
+ #endif
+ 
+   if (NeedsUrlLoader() && common_params_->url.SchemeIsHTTPOrHTTPS()) {
+-    if (GetContentClient()->browser()->ShouldPreconnectNavigation(
+-            frame_tree_node_->current_frame_host()) &&
++    if (GetContentClient()->browser()->ShouldPreconnectNavigationToUrl(
++            frame_tree_node_->current_frame_host(), common_params_->url) &&
+         IsAllowedByConnectionAllowlist(/*is_redirect=*/false,
+                                        /*should_report=*/false)) {
+       auto* storage_partition =
+--- a/content/public/browser/content_browser_client.cc
++++ b/content/public/browser/content_browser_client.cc
+@@ -1730,6 +1730,12 @@
+ bool ContentBrowserClient::ShouldPreconnectNavigation(
+     RenderFrameHost* render_frame_host) {
+   return false;
++}
++
++bool ContentBrowserClient::ShouldPreconnectNavigationToUrl(
++    RenderFrameHost* render_frame_host,
++    const GURL& url) {
++  return ShouldPreconnectNavigation(render_frame_host);
+ }
+ 
+ bool ContentBrowserClient::IsFirstPartySetsEnabled() {
+--- a/content/public/browser/content_browser_client.h
++++ b/content/public/browser/content_browser_client.h
+@@ -2905,6 +2905,12 @@
+ 
+   // Whether a navigation in |render_frame_host| should preconnect early.
+   virtual bool ShouldPreconnectNavigation(RenderFrameHost* render_frame_host);
++
++  // LT Browser: the same for a navigation to |url|. NavigationRequest asks
++  // this one. The default is ShouldPreconnectNavigation().
++  virtual bool ShouldPreconnectNavigationToUrl(
++      RenderFrameHost* render_frame_host,
++      const GURL& url);
+ 
+   // Returns true if First-Party Sets is enabled. The value of this method
+   // should not change in a single browser session.
+--- a/content/public/browser/preconnect_manager.h
++++ b/content/public/browser/preconnect_manager.h
+@@ -80,6 +80,11 @@
+ 
+     // Returns true if the preconnect functionality is enabled.
+     virtual bool IsPreconnectEnabled() = 0;
++
++    // LT Browser: whether a DNS lookup or connection to the host of `url` may
++    // start now. Asked for every job, right before it starts. Lets the
++    // embedder keep a host it would warn about off the network.
++    virtual bool IsPreconnectAllowedForUrl(const GURL& url) { return true; }
+   };
+ 
+   // An observer for testing.
+--- /dev/null
++++ b/chrome/browser/browserlt/lookalike/BUILD.gn
+@@ -0,0 +1,62 @@
++# This Source Code Form is subject to the terms of the Mozilla Public
++# License, v. 2.0. If a copy of the MPL was not distributed with this
++# file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++# The Cyrillic lookalike warning's rule: whether a host should get a warning
++# and which top domain it imitates. Pure on purpose (base, url, url_formatter,
++# net and ICU), so it builds into a small test binary.
++source_set("lookalike_rule") {
++  sources = [
++    "lookalike_rule.cc",
++    "lookalike_rule.h",
++  ]
++  public_deps = [
++    "//base",
++    "//url",
++  ]
++  deps = [
++    "//base:i18n",
++    "//components/url_formatter",
++    "//net",
++    "//third_party/icu",
++  ]
++}
++
++# The two prefs of the warning (mode and allowed sites). Leaf, like
++# //chrome/browser/browserlt:browserlt, which registers them.
++source_set("lookalike_prefs") {
++  sources = [
++    "lookalike_prefs.cc",
++    "lookalike_prefs.h",
++  ]
++  public_deps = [
++    ":lookalike_rule",
++    "//base",
++  ]
++  deps = [
++    "//components/pref_registry",
++    "//components/prefs",
++  ]
++}
++
++# Hosted by
++# //chrome/services/reading_mode_metrics:reading_mode_metrics_unittests, the
++# smallest test binary in //chrome that builds in this tree.
++source_set("lookalike_unittests") {
++  testonly = true
++  sources = [
++    "lookalike_prefs_unittest.cc",
++    "lookalike_unittest.cc",
++  ]
++  deps = [
++    ":lookalike_prefs",
++    ":lookalike_rule",
++    "//base",
++    "//components/pref_registry",
++    "//components/prefs",
++    "//components/prefs:test_support",
++    "//components/url_formatter",
++    "//testing/gtest",
++    "//url",
++  ]
++}
+--- /dev/null
++++ b/chrome/browser/browserlt/lookalike/lookalike_rule.h
+@@ -0,0 +1,53 @@
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this
++// file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++#ifndef CHROME_BROWSER_BROWSERLT_LOOKALIKE_LOOKALIKE_RULE_H_
++#define CHROME_BROWSER_BROWSERLT_LOOKALIKE_LOOKALIKE_RULE_H_
++
++#include <string>
++
++#include "url/gurl.h"
++
++namespace browserlt::lookalike {
++
++// The values match the pref browserlt.lookalike_warning.mode.
++enum class Mode {
++  kNever = 0,
++  // Warn about hosts with a Cyrillic letter that looks like a Latin one, when
++  // Chromium's IDN spoof checker rejects the host or it imitates a top domain.
++  kLookalikeLetters = 1,
++  // Warn about every host with a Cyrillic letter.
++  kAllCyrillic = 2,
++};
++
++struct Verdict {
++  bool warn = false;
++  // https://<top domain>/ when the host imitates a top domain, else empty.
++  GURL suggested_url;
++  // The canonical ASCII host that was judged (see CanonicalHost()). Empty when
++  // the URL is not judged at all, which includes every URL in Mode::kNever.
++  std::string host;
++  // The Unicode form of `host`, for showing to the user.
++  std::u16string display;
++  // Only in Mode::kAllCyrillic: true when the host warns only because of that
++  // mode: Mode::kLookalikeLetters would not warn about it, and it matches no
++  // top domain. The warning page then uses neutral wording instead of calling
++  // the site fake.
++  bool all_cyrillic_only = false;
++};
++
++// The one form of a host that the rule judges and the allowlist stores:
++// lowercase punycode, without a trailing dot and without a leading "www."
++// (when "www." is not part of the registrable domain). So "АPPLE.com",
++// "аpple.com.", "www.аpple.com" and "xn--pple-43d.com" all give the same
++// string. Empty for URLs that are not judged: not http(s), IP addresses,
++// localhost and non-unique (intranet) names.
++std::string CanonicalHost(const GURL& url);
++
++// Judges the host of `url` (never the path or query) under `mode`.
++Verdict Judge(const GURL& url, Mode mode);
++
++}  // namespace browserlt::lookalike
++
++#endif  // CHROME_BROWSER_BROWSERLT_LOOKALIKE_LOOKALIKE_RULE_H_
+--- /dev/null
++++ b/chrome/browser/browserlt/lookalike/lookalike_rule.cc
+@@ -0,0 +1,139 @@
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this
++// file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++#include "chrome/browser/browserlt/lookalike/lookalike_rule.h"
++
++#include <string>
++#include <string_view>
++
++#include "base/check.h"
++#include "base/i18n/char_iterator.h"
++#include "base/no_destructor.h"
++#include "base/strings/strcat.h"
++#include "components/url_formatter/spoof_checks/idn_spoof_checker_types.h"
++#include "components/url_formatter/url_formatter.h"
++#include "net/base/url_util.h"
++#include "third_party/icu/source/common/unicode/uniset.h"
++#include "third_party/icu/source/common/unicode/unistr.h"
++#include "url/gurl.h"
++
++namespace browserlt::lookalike {
++
++namespace {
++
++// The Cyrillic letters that look like Latin ones, in the same notation as the
++// whole-script-confusable table in
++// //components/url_formatter/spoof_checks/idn_spoof_checker.cc, copied from
++// there. Written as \u escapes because several of the letters cannot be told
++// from Latin ones on screen. The pattern is the upstream set, letter for
++// letter (U+0430 U+044B U+0441 ... U+0461).
++constexpr char kLookalikeLettersPattern[] =
++    "[\u0430\u044B\u0441\u0501\u0435\u050D\u04BB\u0456\u044E\u043A\u0458\u04CF"
++    "\u043C\u043E\u0440\u0517\u051B\u0455\u0442\u051D\u0445\u0443\u044A\u044C"
++    "\u04BD\u043F\u0433\u0475\u0461]";
++
++// The same script test the spoof checker uses for Cyrillic.
++constexpr char kCyrillicPattern[] = "[[:Cyrl:]]";
++
++icu::UnicodeSet MakeSet(const char* utf8_pattern) {
++  UErrorCode status = U_ZERO_ERROR;
++  icu::UnicodeSet set(icu::UnicodeString::fromUTF8(utf8_pattern), status);
++  CHECK(U_SUCCESS(status)) << utf8_pattern;
++  set.freeze();
++  return set;
++}
++
++const icu::UnicodeSet& LookalikeLetters() {
++  static const base::NoDestructor<icu::UnicodeSet> set(
++      MakeSet(kLookalikeLettersPattern));
++  return *set;
++}
++
++const icu::UnicodeSet& CyrillicLetters() {
++  static const base::NoDestructor<icu::UnicodeSet> set(
++      MakeSet(kCyrillicPattern));
++  return *set;
++}
++
++bool ContainsAnyOf(const icu::UnicodeSet& set, std::u16string_view text) {
++  for (base::i18n::UTF16CharIterator it(text); !it.end(); it.Advance()) {
++    if (set.contains(it.get())) {
++      return true;
++    }
++  }
++  return false;
++}
++
++}  // namespace
++
++std::string CanonicalHost(const GURL& url) {
++  if (!url.is_valid() || !url.SchemeIsHTTPOrHTTPS() || !url.has_host() ||
++      url.HostIsIPAddress()) {
++    return std::string();
++  }
++  // GURL has already lowercased the host and turned any IDN into punycode.
++  std::string host(url.host());
++  // "example.com." is the same site as "example.com".
++  while (!host.empty() && host.back() == '.') {
++    host.pop_back();
++  }
++  if (host.empty()) {
++    return std::string();
++  }
++  // Only strips a "www." that is a subdomain, never one that is part of the
++  // registrable domain, and leaves intranet names alone.
++  host = url_formatter::StripWWW(host);
++  if (host.empty() || net::HostStringIsLocalhost(host) ||
++      net::IsHostnameNonUnique(host)) {
++    return std::string();
++  }
++  return host;
++}
++
++Verdict Judge(const GURL& url, Mode mode) {
++  Verdict verdict;
++  if (mode == Mode::kNever) {
++    return verdict;
++  }
++  std::string host = CanonicalHost(url);
++  if (host.empty()) {
++    return verdict;
++  }
++  verdict.host = host;
++
++  // The "unsafe" variant always gives the Unicode form and reports the spoof
++  // check result and the top domain separately, instead of falling back to
++  // punycode for hosts that fail the checks.
++  const url_formatter::IDNConversionResult idn =
++      url_formatter::UnsafeIDNToUnicodeWithDetails(host);
++  verdict.display = idn.result;
++
++  const bool has_top_domain = !idn.matching_top_domain.domain.empty();
++  using url_formatter::IDNSpoofCheckerResult;
++  const bool rejected =
++      idn.spoof_check_result != IDNSpoofCheckerResult::kNone &&
++      idn.spoof_check_result != IDNSpoofCheckerResult::kSafe;
++  // The Mode::kLookalikeLetters rule.
++  const bool lookalike = ContainsAnyOf(LookalikeLetters(), idn.result) &&
++                         (rejected || has_top_domain);
++  switch (mode) {
++    case Mode::kLookalikeLetters:
++      verdict.warn = lookalike;
++      break;
++    case Mode::kAllCyrillic:
++      verdict.warn = ContainsAnyOf(CyrillicLetters(), idn.result);
++      verdict.all_cyrillic_only = verdict.warn && !lookalike && !has_top_domain;
++      break;
++    case Mode::kNever:
++      break;
++  }
++
++  if (verdict.warn && has_top_domain) {
++    verdict.suggested_url =
++        GURL(base::StrCat({"https://", idn.matching_top_domain.domain, "/"}));
++  }
++  return verdict;
++}
++
++}  // namespace browserlt::lookalike
+--- /dev/null
++++ b/chrome/browser/browserlt/lookalike/lookalike_unittest.cc
+@@ -0,0 +1,281 @@
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this
++// file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++// Hosted by
++// //chrome/services/reading_mode_metrics:reading_mode_metrics_unittests. Build
++// and run:
++//   ninja -C out/Default reading_mode_metrics_unittests
++//   out/Default/reading_mode_metrics_unittests --gtest_filter='LtLookalike*'
++//
++// Every non-ASCII letter below is written as a \u escape. Many Cyrillic
++// letters are impossible to tell from Latin ones on screen, and a test host
++// typed with the wrong one would pass for the wrong reason. Names of the
++// letters: a = U+0430, e = U+0435, o = U+043E, p = U+0440, c = U+0441,
++// x = U+0445, A = U+0410, s = U+0455, palochka = U+04CF.
++
++#include <string>
++#include <string_view>
++
++#include "base/strings/strcat.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/utf_string_conversions.h"
++#include "chrome/browser/browserlt/lookalike/lookalike_rule.h"
++#include "components/url_formatter/url_formatter.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "url/gurl.h"
++
++namespace browserlt::lookalike {
++namespace {
++
++// Hosts. Cyrillic a + Latin "pple".
++constexpr char kMixedApple[] = "\u0430pple.com";
++// All five letters Cyrillic and all of them lookalikes: a p p palochka e.
++constexpr char kWholeScriptApple[] = "\u0430\u0440\u0440\u04CF\u0435.com";
++// g + Cyrillic o o + "gle".
++constexpr char kGoogle[] = "g\u043E\u043Egle.com";
++// Five Cyrillic lookalikes: s c o p e. Not a top domain.
++constexpr char kScope[] = "\u0455\u0441\u043E\u0440\u0435.com";
++// Cyrillic "yandex" (U+044F U+043D U+0434 U+0435 U+043A U+0441) + "-mail".
++constexpr char kYandexMail[] = "\u044F\u043D\u0434\u0435\u043A\u0441-mail.com";
++// Cyrillic ya zh l + "-mail": none of the letters is in the lookalike set.
++constexpr char kNoLookalikeMail[] = "\u044F\u0436\u043B-mail.com";
++// "kurs": an allowed word.
++constexpr char kKurs[] = "\u043A\u0443\u0440\u0441.com";
++// "primer.rf" and "yandeks.rf": Cyrillic under the Cyrillic TLD.
++constexpr char kPrimerRf[] =
++    "\u043F\u0440\u0438\u043C\u0435\u0440.\u0440\u0444";
++constexpr char kYandexRf[] =
++    "\u044F\u043D\u0434\u0435\u043A\u0441.\u0440\u0444";
++// "mexc": m e x c, all but m lookalikes.
++constexpr char kMexcRf[] = "\u043C\u0435\u0445\u0441.\u0440\u0444";
++constexpr char kMexcRu[] = "\u043C\u0435\u0445\u0441.ru";
++// kScope under .ru: the spec's outcome table, no warning in the default mode.
++constexpr char kScopeRu[] = "\u0455\u0441\u043E\u0440\u0435.ru";
++
++GURL HttpUrl(const std::string& host_and_path) {
++  return GURL(base::StrCat({"http://", host_and_path}));
++}
++
++// What the upstream checker says about the host, to make a failure explain
++// itself.
++std::string Details(const GURL& url) {
++  url_formatter::IDNConversionResult r =
++      url_formatter::UnsafeIDNToUnicodeWithDetails(url.host());
++  return base::StrCat(
++      {"url=", url.spec(), " spoof_check_result=",
++       base::NumberToString(static_cast<int>(r.spoof_check_result)),
++       " matching_top_domain=", r.matching_top_domain.domain});
++}
++
++void ExpectWarn(const std::string& host_and_path,
++                Mode mode = Mode::kLookalikeLetters) {
++  GURL url = HttpUrl(host_and_path);
++  Verdict v = Judge(url, mode);
++  EXPECT_TRUE(v.warn) << Details(url);
++  EXPECT_FALSE(v.host.empty()) << Details(url);
++}
++
++void ExpectWarnWithSuggestion(const std::string& host_and_path,
++                              const std::string& suggested_url,
++                              Mode mode = Mode::kLookalikeLetters) {
++  GURL url = HttpUrl(host_and_path);
++  Verdict v = Judge(url, mode);
++  EXPECT_TRUE(v.warn) << Details(url);
++  EXPECT_EQ(v.suggested_url.spec(), suggested_url) << Details(url);
++}
++
++void ExpectNoWarn(const std::string& host_and_path,
++                  Mode mode = Mode::kLookalikeLetters) {
++  GURL url = HttpUrl(host_and_path);
++  Verdict v = Judge(url, mode);
++  EXPECT_FALSE(v.warn) << Details(url);
++  EXPECT_TRUE(v.suggested_url.is_empty()) << Details(url);
++}
++
++}  // namespace
++
++TEST(LtLookalikeRule, MixedScriptWarnsAndSuggests) {
++  ExpectWarnWithSuggestion(base::StrCat({kMixedApple, "/"}),
++                           "https://apple.com/");
++}
++
++TEST(LtLookalikeRule, WholeScriptConfusableWarnsAndSuggests) {
++  ExpectWarnWithSuggestion(base::StrCat({kWholeScriptApple, "/"}),
++                           "https://apple.com/");
++}
++
++TEST(LtLookalikeRule, SuggestionIsNotUngoogledSubstitution) {
++  GURL url = GURL(base::StrCat({"https://", kGoogle, "/"}));
++  Verdict v = Judge(url, Mode::kLookalikeLetters);
++  EXPECT_TRUE(v.warn) << Details(url);
++  // ungoogled-chromium's domain substitution rewrites google domains in
++  // Chromium's data files. If this fails with "9oo91e.qjz9zk" (or empty), the
++  // compiled top-domain list is substituted.
++  EXPECT_EQ(v.suggested_url.host(), "google.com") << Details(url);
++}
++
++TEST(LtLookalikeRule, WarnsWithoutSuggestionWhenNoTopDomainMatches) {
++  GURL url = HttpUrl(base::StrCat({kScope, "/"}));
++  Verdict v = Judge(url, Mode::kLookalikeLetters);
++  EXPECT_TRUE(v.warn) << Details(url);
++}
++
++TEST(LtLookalikeRule, MixedLabelNeedsALookalikeLetter) {
++  // e and c are lookalikes.
++  ExpectWarn(base::StrCat({kYandexMail, "/"}));
++  // ya, zh and l are not.
++  ExpectNoWarn(base::StrCat({kNoLookalikeMail, "/"}));
++}
++
++TEST(LtLookalikeRule, DoesNotWarnForHonestHosts) {
++  ExpectNoWarn(base::StrCat({kKurs, "/"}));
++  ExpectNoWarn(base::StrCat({kPrimerRf, "/"}));
++  ExpectNoWarn(base::StrCat({kYandexRf, "/"}));
++  ExpectNoWarn(base::StrCat({kMexcRf, "/"}));
++  ExpectNoWarn(base::StrCat({kMexcRu, "/"}));
++  ExpectNoWarn(base::StrCat({kScopeRu, "/"}));
++  ExpectNoWarn("apple.com/");
++}
++
++TEST(LtLookalikeRule, AllCyrillicModeWarnsForEveryCyrillicHost) {
++  ExpectWarn(base::StrCat({kPrimerRf, "/"}), Mode::kAllCyrillic);
++  ExpectWarn(base::StrCat({kNoLookalikeMail, "/"}), Mode::kAllCyrillic);
++  ExpectNoWarn("apple.com/", Mode::kAllCyrillic);
++}
++
++TEST(LtLookalikeRule, AllCyrillicModeStillSuggestsATopDomain) {
++  ExpectWarnWithSuggestion(base::StrCat({kMixedApple, "/"}),
++                           "https://apple.com/", Mode::kAllCyrillic);
++}
++
++// In the opt-in mode, a host that only warns because of that mode gets the
++// neutral warning (all_cyrillic_only); a host that the default mode would
++// also warn about keeps the "fake site" warning.
++TEST(LtLookalikeRule, AllCyrillicOnlyMarksHostsTheDefaultModeLetsThrough) {
++  for (const char* host : {kPrimerRf, kKurs, kNoLookalikeMail, kMexcRu}) {
++    GURL url = HttpUrl(base::StrCat({host, "/"}));
++    Verdict v = Judge(url, Mode::kAllCyrillic);
++    EXPECT_TRUE(v.warn) << Details(url);
++    EXPECT_TRUE(v.all_cyrillic_only) << Details(url);
++    EXPECT_FALSE(Judge(url, Mode::kLookalikeLetters).warn) << Details(url);
++  }
++  for (const char* host : {kMixedApple, kScope, kYandexMail}) {
++    GURL url = HttpUrl(base::StrCat({host, "/"}));
++    Verdict v = Judge(url, Mode::kAllCyrillic);
++    EXPECT_TRUE(v.warn) << Details(url);
++    EXPECT_FALSE(v.all_cyrillic_only) << Details(url);
++  }
++}
++
++TEST(LtLookalikeRule, AllCyrillicOnlyIsFalseOutsideTheOptInMode) {
++  GURL primer = HttpUrl(base::StrCat({kPrimerRf, "/"}));
++  GURL scope = HttpUrl(base::StrCat({kScope, "/"}));
++  EXPECT_FALSE(Judge(primer, Mode::kLookalikeLetters).all_cyrillic_only);
++  EXPECT_FALSE(Judge(scope, Mode::kLookalikeLetters).all_cyrillic_only);
++  EXPECT_FALSE(Judge(primer, Mode::kNever).all_cyrillic_only);
++  EXPECT_FALSE(
++      Judge(HttpUrl("apple.com/"), Mode::kAllCyrillic).all_cyrillic_only);
++}
++
++TEST(LtLookalikeRule, NeverModeNeverWarns) {
++  ExpectNoWarn(base::StrCat({kMixedApple, "/"}), Mode::kNever);
++  ExpectNoWarn(base::StrCat({kPrimerRf, "/"}), Mode::kNever);
++}
++
++TEST(LtLookalikeRule, PathAndQueryAreNotChecked) {
++  const std::string path_cyrillic = "/\u043F\u0443\u0442\u044C";  // "put"
++  const std::string query_cyrillic = "?q=\u044F";
++
++  Verdict plain =
++      Judge(HttpUrl(base::StrCat({kMixedApple, "/"})), Mode::kLookalikeLetters);
++  Verdict with_path =
++      Judge(HttpUrl(base::StrCat({kMixedApple, path_cyrillic, query_cyrillic})),
++            Mode::kLookalikeLetters);
++  EXPECT_TRUE(with_path.warn);
++  EXPECT_EQ(with_path.warn, plain.warn);
++  EXPECT_EQ(with_path.host, plain.host);
++  EXPECT_EQ(with_path.suggested_url, plain.suggested_url);
++
++  // A Latin host with a Cyrillic path is not warned about, in any mode.
++  for (Mode mode : {Mode::kLookalikeLetters, Mode::kAllCyrillic}) {
++    Verdict v =
++        Judge(HttpUrl(base::StrCat({"example.com", path_cyrillic})), mode);
++    EXPECT_FALSE(v.warn);
++    EXPECT_EQ(v.host, "example.com");
++  }
++}
++
++// Review focus 5. The canonical form is what the rule judges and what the
++// allowlist stores: lowercase punycode, no trailing dot, no leading "www.".
++// The canonical form of the mixed-script apple host is therefore
++// "xn--pple-43d.com".
++TEST(LtLookalikeRule, OddHostFormsGiveTheSameCanonicalHostAndVerdict) {
++  const GURL base_url = HttpUrl(base::StrCat({kMixedApple, "/"}));
++  const std::string canonical = CanonicalHost(base_url);
++  EXPECT_EQ(canonical, "xn--pple-43d.com");
++
++  const char* const kForms[] = {
++      "\u0410PPLE.com",       // uppercase Cyrillic A, uppercase Latin
++      "\u0430pple.com.",      // trailing dot
++      "www.\u0430pple.com",   // www
++      "WWW.\u0410pple.com.",  // all three at once
++      "xn--pple-43d.com",     // punycode in the URL
++      "XN--PPLE-43D.COM",     // uppercase punycode
++  };
++  for (const char* form : kForms) {
++    GURL url = HttpUrl(base::StrCat({form, "/"}));
++    EXPECT_EQ(CanonicalHost(url), canonical) << Details(url);
++    Verdict v = Judge(url, Mode::kLookalikeLetters);
++    EXPECT_TRUE(v.warn) << Details(url);
++    EXPECT_EQ(v.host, canonical) << Details(url);
++    EXPECT_EQ(v.display, base::UTF8ToUTF16(std::string_view(kMixedApple)))
++        << Details(url);
++    EXPECT_EQ(v.suggested_url.spec(), "https://apple.com/") << Details(url);
++  }
++}
++
++TEST(LtLookalikeRule, WwwIsOnlyStrippedWhenItIsASubdomain) {
++  // "www" can be the registrable name itself.
++  EXPECT_EQ(CanonicalHost(GURL("http://www.com/")), "www.com");
++  EXPECT_EQ(CanonicalHost(GURL("http://www.example.com/")), "example.com");
++  EXPECT_EQ(CanonicalHost(GURL("https://example.com./")), "example.com");
++  // Only one leading "www." goes.
++  EXPECT_EQ(CanonicalHost(GURL("http://www.www.example.com/")),
++            "www.example.com");
++  // Other subdomains are part of the host.
++  EXPECT_EQ(CanonicalHost(GURL("http://mail.example.com/")),
++            "mail.example.com");
++}
++
++TEST(LtLookalikeRule, UnjudgedUrlsHaveNoHostAndNoWarning) {
++  for (Mode mode : {Mode::kLookalikeLetters, Mode::kAllCyrillic}) {
++    const GURL kUnjudged[] = {
++        GURL(base::StrCat({"ftp://", kMixedApple, "/"})),
++        GURL("http://localhost/"),
++        GURL("http://sub.localhost/"),
++        GURL(base::StrCat({"http://", "\u0430pple", "/"})),  // non-unique
++        GURL("http://127.0.0.1/"),
++        GURL("http://[::1]/"),
++        GURL("about:blank"),
++        GURL(),
++    };
++    for (const GURL& url : kUnjudged) {
++      Verdict v = Judge(url, mode);
++      EXPECT_FALSE(v.warn) << url.spec();
++      EXPECT_TRUE(v.host.empty()) << url.spec();
++      EXPECT_TRUE(v.display.empty()) << url.spec();
++      EXPECT_TRUE(v.suggested_url.is_empty()) << url.spec();
++      EXPECT_EQ(CanonicalHost(url), "") << url.spec();
++    }
++  }
++}
++
++TEST(LtLookalikeRule, HttpsIsJudgedLikeHttp) {
++  Verdict v = Judge(GURL(base::StrCat({"https://", kMixedApple, "/"})),
++                    Mode::kLookalikeLetters);
++  EXPECT_TRUE(v.warn);
++  EXPECT_EQ(v.host, "xn--pple-43d.com");
++}
++
++}  // namespace browserlt::lookalike
+--- /dev/null
++++ b/chrome/browser/browserlt/lookalike/lookalike_prefs.h
+@@ -0,0 +1,56 @@
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this
++// file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++#ifndef CHROME_BROWSER_BROWSERLT_LOOKALIKE_LOOKALIKE_PREFS_H_
++#define CHROME_BROWSER_BROWSERLT_LOOKALIKE_LOOKALIKE_PREFS_H_
++
++#include <string>
++#include <string_view>
++
++#include "chrome/browser/browserlt/lookalike/lookalike_rule.h"
++
++class PrefService;
++
++namespace user_prefs {
++class PrefRegistrySyncable;
++}  // namespace user_prefs
++
++namespace browserlt::lookalike {
++
++// Integer: 0 = never warn, 1 = lookalike letters (the default), 2 = every
++// Cyrillic letter. See Mode.
++inline constexpr char kModePref[] = "browserlt.lookalike_warning.mode";
++
++// Dictionary: the sites the user chose to continue to anyway. The key is the
++// canonical ASCII host (see CanonicalHost(): punycode, lowercase, no trailing
++// dot, no "www."), the value is its Unicode form, for showing in Settings
++// (which cannot convert punycode in JavaScript).
++inline constexpr char kAllowedSitesPref[] =
++    "browserlt.lookalike_warning.allowed_sites";
++
++// Called from browserlt::RegisterProfilePrefs().
++void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry);
++
++// The mode pref. A value outside 0..2 (a hand-edited profile) reads as
++// Mode::kLookalikeLetters, the default, so a bad value never turns the warning
++// off silently.
++Mode GetMode(const PrefService& prefs);
++
++// Whether `canonical_host` is in the allowed sites. It must already be in
++// canonical form (CanonicalHost() or Verdict::host): it is not canonicalized
++// here, so "www.xn--pple-43d.com" is a different key from
++// "xn--pple-43d.com".
++bool IsAllowed(const PrefService& prefs, std::string_view canonical_host);
++
++// Adds `canonical_host` (same rule as IsAllowed()) with its Unicode form
++// `display`. Allowing a host twice keeps one entry. Ignores an empty host.
++// Only for a normal profile's PrefService: incognito allowances stay in
++// memory (chrome/browser/lookalikes/lt_lookalike_allowlist.h).
++void Allow(PrefService& prefs,
++           std::string_view canonical_host,
++           std::u16string_view display);
++
++}  // namespace browserlt::lookalike
++
++#endif  // CHROME_BROWSER_BROWSERLT_LOOKALIKE_LOOKALIKE_PREFS_H_
+--- /dev/null
++++ b/chrome/browser/browserlt/lookalike/lookalike_prefs.cc
+@@ -0,0 +1,51 @@
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this
++// file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++#include "chrome/browser/browserlt/lookalike/lookalike_prefs.h"
++
++#include <string>
++#include <string_view>
++
++#include "base/values.h"
++#include "components/pref_registry/pref_registry_syncable.h"
++#include "components/prefs/pref_service.h"
++#include "components/prefs/scoped_user_pref_update.h"
++
++namespace browserlt::lookalike {
++
++void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry) {
++  registry->RegisterIntegerPref(kModePref,
++                                static_cast<int>(Mode::kLookalikeLetters));
++  registry->RegisterDictionaryPref(kAllowedSitesPref);
++}
++
++Mode GetMode(const PrefService& prefs) {
++  switch (prefs.GetInteger(kModePref)) {
++    case static_cast<int>(Mode::kNever):
++      return Mode::kNever;
++    case static_cast<int>(Mode::kAllCyrillic):
++      return Mode::kAllCyrillic;
++    default:
++      return Mode::kLookalikeLetters;
++  }
++}
++
++bool IsAllowed(const PrefService& prefs, std::string_view canonical_host) {
++  // contains() takes the key as is. A host is never a dotted path here.
++  return prefs.GetDict(kAllowedSitesPref).contains(canonical_host);
++}
++
++void Allow(PrefService& prefs,
++           std::string_view canonical_host,
++           std::u16string_view display) {
++  if (canonical_host.empty()) {
++    return;
++  }
++  // Dict::Set() takes the key literally (unlike SetByDottedPath()), which a
++  // host with dots in it needs.
++  ScopedDictPrefUpdate update(&prefs, kAllowedSitesPref);
++  update->Set(canonical_host, display);
++}
++
++}  // namespace browserlt::lookalike
+--- /dev/null
++++ b/chrome/browser/browserlt/lookalike/lookalike_prefs_unittest.cc
+@@ -0,0 +1,119 @@
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this
++// file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++// Hosted by
++// //chrome/services/reading_mode_metrics:reading_mode_metrics_unittests, like
++// lookalike_unittest.cc. Run with
++//   --gtest_filter='LtLookalikePrefs*'
++//
++// The Cyrillic letter in the Unicode form is written as a \u escape (U+0430,
++// Cyrillic small a, which looks like a Latin "a").
++
++#include "chrome/browser/browserlt/lookalike/lookalike_prefs.h"
++
++#include <memory>
++#include <string>
++
++#include "base/memory/scoped_refptr.h"
++#include "base/values.h"
++#include "components/pref_registry/pref_registry_syncable.h"
++#include "components/prefs/pref_service.h"
++#include "components/prefs/pref_service_factory.h"
++#include "components/prefs/testing_pref_store.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace browserlt::lookalike {
++namespace {
++
++// The canonical host of the mixed-script apple.com, and its Unicode form.
++constexpr char kHost[] = "xn--pple-43d.com";
++constexpr char16_t kDisplay[] = u"\u0430pple.com";
++
++class LtLookalikePrefs : public testing::Test {
++ protected:
++  LtLookalikePrefs() {
++    // Registers through the real RegisterProfilePrefs() on a
++    // PrefRegistrySyncable, like the browser does, and builds an in-memory
++    // PrefService on it.
++    auto registry = base::MakeRefCounted<user_prefs::PrefRegistrySyncable>();
++    RegisterProfilePrefs(registry.get());
++    user_store_ = base::MakeRefCounted<TestingPrefStore>();
++    PrefServiceFactory factory;
++    factory.set_user_prefs(user_store_);
++    prefs_ = factory.Create(registry);
++  }
++
++  PrefService& prefs() { return *prefs_; }
++
++  scoped_refptr<TestingPrefStore> user_store_;
++  std::unique_ptr<PrefService> prefs_;
++};
++
++TEST_F(LtLookalikePrefs, ModeDefaultsToLookalikeLetters) {
++  EXPECT_EQ(GetMode(prefs()), Mode::kLookalikeLetters);
++  EXPECT_EQ(prefs().GetInteger(kModePref), 1);
++}
++
++TEST_F(LtLookalikePrefs, ModeReadsBackEveryValidValue) {
++  prefs().SetInteger(kModePref, 0);
++  EXPECT_EQ(GetMode(prefs()), Mode::kNever);
++  prefs().SetInteger(kModePref, 2);
++  EXPECT_EQ(GetMode(prefs()), Mode::kAllCyrillic);
++  prefs().SetInteger(kModePref, 1);
++  EXPECT_EQ(GetMode(prefs()), Mode::kLookalikeLetters);
++}
++
++TEST_F(LtLookalikePrefs, OutOfRangeModeReadsAsLookalikeLetters) {
++  prefs().SetInteger(kModePref, 7);
++  EXPECT_EQ(GetMode(prefs()), Mode::kLookalikeLetters);
++  prefs().SetInteger(kModePref, -1);
++  EXPECT_EQ(GetMode(prefs()), Mode::kLookalikeLetters);
++}
++
++TEST_F(LtLookalikePrefs, NothingIsAllowedByDefault) {
++  EXPECT_TRUE(prefs().GetDict(kAllowedSitesPref).empty());
++  EXPECT_FALSE(IsAllowed(prefs(), kHost));
++}
++
++TEST_F(LtLookalikePrefs, AllowStoresTheHostWithItsUnicodeForm) {
++  Allow(prefs(), kHost, kDisplay);
++
++  EXPECT_TRUE(IsAllowed(prefs(), kHost));
++  // The host is stored as given, so another form of it is not allowed.
++  EXPECT_FALSE(IsAllowed(prefs(), "www.xn--pple-43d.com"));
++  EXPECT_FALSE(IsAllowed(prefs(), "xn--pple-43d.org"));
++  EXPECT_FALSE(IsAllowed(prefs(), ""));
++
++  // The dictionary maps the host (a key with dots in it) to the UTF-8 Unicode
++  // form: U+0430 followed by "pple.com", as the bytes D0 B0 70 70 6C 65 ...
++  base::DictValue expected;
++  expected.Set(kHost, "\xD0\xB0pple.com");
++  EXPECT_EQ(prefs().GetDict(kAllowedSitesPref), expected);
++}
++
++TEST_F(LtLookalikePrefs, AllowingTwiceKeepsOneEntry) {
++  Allow(prefs(), kHost, kDisplay);
++  Allow(prefs(), kHost, kDisplay);
++
++  EXPECT_EQ(prefs().GetDict(kAllowedSitesPref).size(), 1u);
++  EXPECT_TRUE(IsAllowed(prefs(), kHost));
++}
++
++TEST_F(LtLookalikePrefs, AllowedHostsAreIndependent) {
++  Allow(prefs(), kHost, kDisplay);
++  Allow(prefs(), "mail.xn--pple-43d.com", u"mail.\u0430pple.com");
++
++  EXPECT_EQ(prefs().GetDict(kAllowedSitesPref).size(), 2u);
++  EXPECT_TRUE(IsAllowed(prefs(), kHost));
++  EXPECT_TRUE(IsAllowed(prefs(), "mail.xn--pple-43d.com"));
++}
++
++TEST_F(LtLookalikePrefs, AllowIgnoresAnEmptyHost) {
++  Allow(prefs(), "", u"");
++  EXPECT_TRUE(prefs().GetDict(kAllowedSitesPref).empty());
++  EXPECT_FALSE(IsAllowed(prefs(), ""));
++}
++
++}  // namespace
++}  // namespace browserlt::lookalike
+--- /dev/null
++++ b/chrome/browser/lookalikes/lt_lookalike_controller_client.h
+@@ -0,0 +1,62 @@
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this
++// file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++#ifndef CHROME_BROWSER_LOOKALIKES_LT_LOOKALIKE_CONTROLLER_CLIENT_H_
++#define CHROME_BROWSER_LOOKALIKES_LT_LOOKALIKE_CONTROLLER_CLIENT_H_
++
++#include "chrome/browser/lookalikes/lookalike_url_controller_client.h"
++#include "content/public/common/referrer.h"
++#include "ui/base/page_transition_types.h"
++#include "url/gurl.h"
++
++namespace content {
++class WebContents;
++}  // namespace content
++
++// The controller of LT Browser's Cyrillic lookalike warning. The warning is
++// shown before the warned host gets any request, so "continue" cannot just
++// reload: it adds the host to the allowed sites and starts the navigation
++// again from the first URL of its redirect chain. The safe button opens the
++// suggested site as upstream does; without a suggestion it goes back in
++// history, or opens the new tab page in place of the warning when the tab
++// cannot go back.
++class LtLookalikeControllerClient : public LookalikeUrlControllerClient {
++ public:
++  // `request_url` is the warned hop, `safe_url` the suggestion (or empty),
++  // `restart_url` the first URL of the redirect chain, `referrer` the
++  // referrer of that first request and `transition` the page transition
++  // "continue" restarts with.
++  LtLookalikeControllerClient(content::WebContents* web_contents,
++                              const GURL& request_url,
++                              const GURL& safe_url,
++                              const GURL& restart_url,
++                              content::Referrer referrer,
++                              ui::PageTransition transition);
++
++  LtLookalikeControllerClient(const LtLookalikeControllerClient&) = delete;
++  LtLookalikeControllerClient& operator=(const LtLookalikeControllerClient&) =
++      delete;
++
++  ~LtLookalikeControllerClient() override;
++
++  // LookalikeUrlControllerClient:
++  void GoBack() override;
++  void Proceed() override;
++  // The warning page calls this for its safe button when there is no
++  // suggestion (LookalikeUrlBlockingPage::CommandReceived()), with the new
++  // tab page. It goes back instead; see GoBack().
++  void OpenUrlInCurrentTab(const GURL& url) override;
++
++ private:
++  // GoBack() without a suggestion.
++  void GoBackOrOpenNewTabPage();
++
++  const GURL request_url_;
++  const GURL safe_url_;
++  const GURL restart_url_;
++  const content::Referrer referrer_;
++  const ui::PageTransition transition_;
++};
++
++#endif  // CHROME_BROWSER_LOOKALIKES_LT_LOOKALIKE_CONTROLLER_CLIENT_H_
+--- /dev/null
++++ b/chrome/browser/lookalikes/lt_lookalike_controller_client.cc
+@@ -0,0 +1,96 @@
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this
++// file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++#include "chrome/browser/lookalikes/lt_lookalike_controller_client.h"
++
++#include <string>
++#include <utility>
++
++#include "chrome/browser/browserlt/lookalike/lookalike_rule.h"
++#include "chrome/browser/lookalikes/lt_lookalike_allowlist.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/common/webui_url_constants.h"
++#include "components/url_formatter/url_formatter.h"
++#include "content/public/browser/navigation_controller.h"
++#include "content/public/browser/page_navigator.h"
++#include "content/public/browser/web_contents.h"
++#include "ui/base/page_transition_types.h"
++#include "ui/base/window_open_disposition.h"
++
++LtLookalikeControllerClient::LtLookalikeControllerClient(
++    content::WebContents* web_contents,
++    const GURL& request_url,
++    const GURL& safe_url,
++    const GURL& restart_url,
++    content::Referrer referrer,
++    ui::PageTransition transition)
++    : LookalikeUrlControllerClient(web_contents, request_url, safe_url),
++      request_url_(request_url),
++      safe_url_(safe_url),
++      restart_url_(restart_url),
++      referrer_(std::move(referrer)),
++      transition_(transition) {}
++
++LtLookalikeControllerClient::~LtLookalikeControllerClient() = default;
++
++void LtLookalikeControllerClient::GoBack() {
++  if (safe_url_.is_valid()) {
++    // Upstream: open the suggested site in place of the warning.
++    LookalikeUrlControllerClient::GoBack();
++    return;
++  }
++  GoBackOrOpenNewTabPage();
++}
++
++void LtLookalikeControllerClient::OpenUrlInCurrentTab(const GURL& url) {
++  if (!safe_url_.is_valid() && url == chrome::ChromeUINewTabURLAsGURL()) {
++    GoBackOrOpenNewTabPage();
++    return;
++  }
++  LookalikeUrlControllerClient::OpenUrlInCurrentTab(url);
++}
++
++void LtLookalikeControllerClient::GoBackOrOpenNewTabPage() {
++  // "Back to safety": the page before the warning. The warning entry stays
++  // as the forward entry; going forward judges the host again.
++  content::NavigationController& controller = web_contents()->GetController();
++  if (controller.CanGoBack()) {
++    controller.GoBack();
++    return;
++  }
++  // Nothing to go back to (a new tab): the new tab page, in place of the
++  // warning, so Back does not return to it.
++  content::OpenURLParams params =
++      content::OpenURLParams::CreateBrowserInitiated(
++          chrome::ChromeUINewTabURLAsGURL(), WindowOpenDisposition::CURRENT_TAB,
++          ui::PAGE_TRANSITION_AUTO_TOPLEVEL);
++  params.should_replace_current_entry = true;
++  web_contents()->OpenURL(params, /*navigation_handle_callback=*/{});
++}
++
++void LtLookalikeControllerClient::Proceed() {
++  // The key and its Unicode form come from the URL itself, not from the mode
++  // pref: in Mode::kNever a Verdict has no host, and the user did choose to
++  // continue to this host.
++  const std::string host = browserlt::lookalike::CanonicalHost(request_url_);
++  const std::u16string display =
++      url_formatter::UnsafeIDNToUnicodeWithDetails(host).result;
++  // An incognito profile keeps this in memory only (see
++  // lt_lookalike_allowlist.h).
++  lt_lookalike::Allow(
++      Profile::FromBrowserContext(web_contents()->GetBrowserContext()), host,
++      display);
++
++  // Not the base class's Reload(): the warning page stands in for the warned
++  // hop, which may be a redirect target. Start again from the first URL so
++  // the whole chain is requested, now with the host allowed, and with the
++  // original navigation's transition (e.g. typed in the command bar). Like
++  // upstream's Reload(), this is a browser-initiated navigation.
++  content::OpenURLParams params =
++      content::OpenURLParams::CreateBrowserInitiated(
++          restart_url_, WindowOpenDisposition::CURRENT_TAB, transition_,
++          referrer_);
++  params.should_replace_current_entry = true;
++  web_contents()->OpenURL(params, /*navigation_handle_callback=*/{});
++}
+--- /dev/null
++++ b/chrome/app/lookalike_warning_strings.grdp
+@@ -0,0 +1,46 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- This Source Code Form is subject to the terms of the Mozilla Public
++     License, v. 2.0. If a copy of the MPL was not distributed with this
++     file, You can obtain one at https://mozilla.org/MPL/2.0/. -->
++<!-- Strings of the Cyrillic lookalike warning: its block in Settings >
++     Privacy and security, and the neutral wording of the warning page
++     (included from generated_resources.grd). The Dutch text is in
++     resources/generated_resources_nl.xtb. -->
++<grit-part>
++  <message name="IDS_LT_LOOKALIKE_SETTINGS_TITLE" desc="Heading of the Settings block for the warning about web addresses that imitate other addresses with Cyrillic letters (for example 'аpple.com' with a Cyrillic 'а').">
++    Lookalike addresses
++  </message>
++  <message name="IDS_LT_LOOKALIKE_SETTINGS_DESCRIPTION" desc="Explanation under the heading of the Settings block for the lookalike address warning.">
++    Warns before you open a site whose address uses Cyrillic letters that look like Latin ones.
++  </message>
++  <message name="IDS_LT_LOOKALIKE_SETTINGS_MODE_LABEL" desc="Label in front of the three choices of when the lookalike address warning is shown.">
++    Warn for
++  </message>
++  <message name="IDS_LT_LOOKALIKE_SETTINGS_MODE_LOOKALIKE" desc="Choice for the lookalike address warning (the default): warn when the address has Cyrillic letters that look like Latin letters.">
++    Letters that look like Latin ones
++  </message>
++  <message name="IDS_LT_LOOKALIKE_SETTINGS_MODE_ALL_CYRILLIC" desc="Choice for the lookalike address warning: warn when the address has any Cyrillic letter.">
++    Every Cyrillic letter
++  </message>
++  <message name="IDS_LT_LOOKALIKE_SETTINGS_MODE_NEVER" desc="Choice for the lookalike address warning: never show the warning.">
++    Never
++  </message>
++  <message name="IDS_LT_LOOKALIKE_SETTINGS_ALLOWED_SITES" desc="Heading of the list of sites the user opened anyway from the lookalike address warning. These sites get no warning.">
++    Allowed sites
++  </message>
++  <message name="IDS_LT_LOOKALIKE_SETTINGS_NO_SITES" desc="Shown instead of the list of allowed sites when the list is empty.">
++    No sites yet.
++  </message>
++  <message name="IDS_LT_LOOKALIKE_SETTINGS_REMOVE" desc="Button next to an allowed site in the lookalike address warning's list. Removes the site from the list, so it gets the warning again.">
++    Remove
++  </message>
++  <message name="IDS_LT_LOOKALIKE_SETTINGS_REMOVE_A11Y" is_accessibility_with_no_ui="true" desc="Accessible name of the button next to an allowed site in the lookalike address warning's list, read by screen readers. Says which site the button removes.">
++    Remove <ph name="SITE">$1<ex>аpple.com</ex></ph>
++  </message>
++  <message name="IDS_LT_LOOKALIKE_NEUTRAL_HEADING" desc="Heading of the warning page shown before opening an address with Cyrillic letters, when the user chose to be warned about every Cyrillic letter and the address does not imitate another one.">
++    This address uses Cyrillic letters
++  </message>
++  <message name="IDS_LT_LOOKALIKE_NEUTRAL_PARAGRAPH" desc="Text under the heading of the warning page shown before opening an address with Cyrillic letters, when the user chose to be warned about every Cyrillic letter and the address does not imitate another one.">
++    You asked to be warned about every address with Cyrillic letters. Check that this is the site you meant to visit.
++  </message>
++</grit-part>
+--- /dev/null
++++ b/chrome/browser/lookalikes/lt_lookalike_allowlist.h
+@@ -0,0 +1,45 @@
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this
++// file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++#ifndef CHROME_BROWSER_LOOKALIKES_LT_LOOKALIKE_ALLOWLIST_H_
++#define CHROME_BROWSER_LOOKALIKES_LT_LOOKALIKE_ALLOWLIST_H_
++
++#include <string>
++#include <string_view>
++
++#include "chrome/browser/browserlt/lookalike/lookalike_rule.h"
++
++class Profile;
++
++// The Cyrillic lookalike warning's settings as one profile sees them.
++//
++// The mode and the allowed sites live in the original (normal) profile's
++// prefs. An incognito profile reads them live, so a change in Settings
++// applies to incognito tabs at once. "Continue" in incognito never writes
++// them: it adds the host to a set in memory that belongs to that incognito
++// profile and goes away with it.
++namespace lt_lookalike {
++
++browserlt::lookalike::Mode GetMode(Profile* profile);
++
++// Whether `canonical_host` (see browserlt::lookalike::CanonicalHost()) is in
++// the original profile's allowed sites or, for an incognito profile, in its
++// in-memory set.
++bool IsAllowed(Profile* profile, std::string_view canonical_host);
++
++// Allows `canonical_host`: in the allowed sites pref for a normal profile, in
++// the in-memory set for an incognito one. Ignores an empty host.
++void Allow(Profile* profile,
++           std::string_view canonical_host,
++           std::u16string_view display);
++
++// Whether a navigation to `url` would get the warning now: its host warns in
++// the profile's mode and is not allowed. The preconnect and prefetch layers
++// use it so that such a host gets no DNS lookup or connection before the
++// user chooses ("Preload pages" on).
++bool WouldWarn(Profile* profile, const GURL& url);
++
++}  // namespace lt_lookalike
++
++#endif  // CHROME_BROWSER_LOOKALIKES_LT_LOOKALIKE_ALLOWLIST_H_
+--- /dev/null
++++ b/chrome/browser/lookalikes/lt_lookalike_allowlist.cc
+@@ -0,0 +1,88 @@
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this
++// file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++#include "chrome/browser/lookalikes/lt_lookalike_allowlist.h"
++
++#include <functional>
++#include <memory>
++#include <set>
++#include <string>
++#include <string_view>
++
++#include "base/supports_user_data.h"
++#include "chrome/browser/browserlt/lookalike/lookalike_prefs.h"
++#include "chrome/browser/profiles/profile.h"
++#include "url/gurl.h"
++
++namespace lt_lookalike {
++
++namespace {
++
++// The hosts allowed in one incognito profile, as user data of that profile.
++class OtrAllowedSites : public base::SupportsUserData::Data {
++ public:
++  static OtrAllowedSites* Get(Profile* profile) {
++    return static_cast<OtrAllowedSites*>(profile->GetUserData(&kKey));
++  }
++
++  static OtrAllowedSites* GetOrCreate(Profile* profile) {
++    if (OtrAllowedSites* sites = Get(profile)) {
++      return sites;
++    }
++    auto sites = std::make_unique<OtrAllowedSites>();
++    OtrAllowedSites* raw = sites.get();
++    profile->SetUserData(&kKey, std::move(sites));
++    return raw;
++  }
++
++  std::set<std::string, std::less<>> hosts;
++
++ private:
++  static const char kKey;
++};
++
++const char OtrAllowedSites::kKey = 0;
++
++}  // namespace
++
++browserlt::lookalike::Mode GetMode(Profile* profile) {
++  return browserlt::lookalike::GetMode(
++      *profile->GetOriginalProfile()->GetPrefs());
++}
++
++bool IsAllowed(Profile* profile, std::string_view canonical_host) {
++  if (browserlt::lookalike::IsAllowed(
++          *profile->GetOriginalProfile()->GetPrefs(), canonical_host)) {
++    return true;
++  }
++  if (!profile->IsOffTheRecord()) {
++    return false;
++  }
++  const OtrAllowedSites* sites = OtrAllowedSites::Get(profile);
++  return sites && sites->hosts.contains(canonical_host);
++}
++
++void Allow(Profile* profile,
++           std::string_view canonical_host,
++           std::u16string_view display) {
++  if (canonical_host.empty()) {
++    return;
++  }
++  if (profile->IsOffTheRecord()) {
++    OtrAllowedSites::GetOrCreate(profile)->hosts.emplace(canonical_host);
++    return;
++  }
++  browserlt::lookalike::Allow(*profile->GetPrefs(), canonical_host, display);
++}
++
++bool WouldWarn(Profile* profile, const GURL& url) {
++  if (!profile) {
++    return false;
++  }
++  const browserlt::lookalike::Verdict verdict =
++      browserlt::lookalike::Judge(url, GetMode(profile));
++  return verdict.warn && !IsAllowed(profile, verdict.host);
++}
++
++}  // namespace lt_lookalike
+--- /dev/null
++++ b/chrome/browser/lookalikes/lt_lookalike_bfcache_guard.h
+@@ -0,0 +1,48 @@
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this
++// file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++#ifndef CHROME_BROWSER_LOOKALIKES_LT_LOOKALIKE_BFCACHE_GUARD_H_
++#define CHROME_BROWSER_LOOKALIKES_LT_LOOKALIKE_BFCACHE_GUARD_H_
++
++#include "content/public/browser/web_contents_observer.h"
++#include "content/public/browser/web_contents_user_data.h"
++
++class GURL;
++
++// Keeps pages of hosts with a Cyrillic letter out of the back/forward cache.
++//
++// The lookalike warning judges a host when a navigation starts
++// (LookalikeUrlNavigationThrottle::MaybeWarnLt()). A page restored from the
++// back/forward cache starts no navigation request, so it would skip that:
++// a page loaded while its host was allowed would come back after the user
++// removed the host in Settings, and a page loaded under a laxer mode would
++// come back after the user chose a stricter one. Every host that some mode
++// warns about has a Cyrillic letter, so such a page is made ineligible for
++// the cache when it commits, and Back loads it again through the throttle.
++//
++// The throttle attaches this to a tab when it sees a host in punycode.
++class LtLookalikeBfcacheGuard
++    : public content::WebContentsObserver,
++      public content::WebContentsUserData<LtLookalikeBfcacheGuard> {
++ public:
++  LtLookalikeBfcacheGuard(const LtLookalikeBfcacheGuard&) = delete;
++  LtLookalikeBfcacheGuard& operator=(const LtLookalikeBfcacheGuard&) = delete;
++  ~LtLookalikeBfcacheGuard() override;
++
++  // Whether a page of `url` must stay out of the cache: its host warns in
++  // Mode::kAllCyrillic, the strictest mode.
++  static bool ShouldKeepOutOfCache(const GURL& url);
++
++  // content::WebContentsObserver:
++  void DidFinishNavigation(
++      content::NavigationHandle* navigation_handle) override;
++
++ private:
++  friend class content::WebContentsUserData<LtLookalikeBfcacheGuard>;
++  explicit LtLookalikeBfcacheGuard(content::WebContents* web_contents);
++
++  WEB_CONTENTS_USER_DATA_KEY_DECL();
++};
++
++#endif  // CHROME_BROWSER_LOOKALIKES_LT_LOOKALIKE_BFCACHE_GUARD_H_
+--- /dev/null
++++ b/chrome/browser/lookalikes/lt_lookalike_bfcache_guard.cc
+@@ -0,0 +1,42 @@
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this
++// file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++#include "chrome/browser/lookalikes/lt_lookalike_bfcache_guard.h"
++
++#include "chrome/browser/browserlt/lookalike/lookalike_rule.h"
++#include "components/back_forward_cache/back_forward_cache_disable.h"
++#include "components/back_forward_cache/disabled_reason_id.h"
++#include "content/public/browser/back_forward_cache.h"
++#include "content/public/browser/navigation_handle.h"
++#include "url/gurl.h"
++
++LtLookalikeBfcacheGuard::LtLookalikeBfcacheGuard(
++    content::WebContents* web_contents)
++    : content::WebContentsObserver(web_contents),
++      content::WebContentsUserData<LtLookalikeBfcacheGuard>(*web_contents) {}
++
++LtLookalikeBfcacheGuard::~LtLookalikeBfcacheGuard() = default;
++
++// static
++bool LtLookalikeBfcacheGuard::ShouldKeepOutOfCache(const GURL& url) {
++  return browserlt::lookalike::Judge(url,
++                                     browserlt::lookalike::Mode::kAllCyrillic)
++      .warn;
++}
++
++void LtLookalikeBfcacheGuard::DidFinishNavigation(
++    content::NavigationHandle* navigation_handle) {
++  if (!navigation_handle->IsInPrimaryMainFrame() ||
++      !navigation_handle->HasCommitted() ||
++      navigation_handle->IsSameDocument() || navigation_handle->IsErrorPage() ||
++      !ShouldKeepOutOfCache(navigation_handle->GetURL())) {
++    return;
++  }
++  content::BackForwardCache::DisableForRenderFrameHost(
++      navigation_handle->GetRenderFrameHost(),
++      back_forward_cache::DisabledReason(
++          back_forward_cache::DisabledReasonId::kBrowserLtLookalikeHost));
++}
++
++WEB_CONTENTS_USER_DATA_KEY_IMPL(LtLookalikeBfcacheGuard);
+--- /dev/null
++++ b/chrome/browser/lookalikes/lt_lookalike_blocking_page.h
+@@ -0,0 +1,45 @@
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this
++// file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++#ifndef CHROME_BROWSER_LOOKALIKES_LT_LOOKALIKE_BLOCKING_PAGE_H_
++#define CHROME_BROWSER_LOOKALIKES_LT_LOOKALIKE_BLOCKING_PAGE_H_
++
++#include <memory>
++
++#include "chrome/browser/lookalikes/lookalike_url_blocking_page.h"
++
++// The warning page of LT Browser's Cyrillic lookalike warning: upstream's
++// lookalike page, with neutral wording for a host that warns only because
++// the user chose "every Cyrillic letter" (Verdict::all_cyrillic_only): such a
++// host passes the spoof checks, so the page does not call it fake. The
++// buttons stay the same.
++class LtLookalikeBlockingPage : public LookalikeUrlBlockingPage {
++ public:
++  // The arguments are LookalikeUrlBlockingPage's, plus `neutral`.
++  LtLookalikeBlockingPage(
++      content::WebContents* web_contents,
++      const GURL& safe_url,
++      const GURL& request_url,
++      ukm::SourceId source_id,
++      lookalikes::LookalikeUrlMatchType match_type,
++      bool triggered_by_initial_url,
++      bool neutral,
++      std::unique_ptr<
++          security_interstitials::SecurityInterstitialControllerClient>
++          controller);
++
++  LtLookalikeBlockingPage(const LtLookalikeBlockingPage&) = delete;
++  LtLookalikeBlockingPage& operator=(const LtLookalikeBlockingPage&) = delete;
++
++  ~LtLookalikeBlockingPage() override;
++
++ protected:
++  // LookalikeUrlBlockingPage:
++  void PopulateInterstitialStrings(base::DictValue& load_time_data) override;
++
++ private:
++  const bool neutral_;
++};
++
++#endif  // CHROME_BROWSER_LOOKALIKES_LT_LOOKALIKE_BLOCKING_PAGE_H_
+--- /dev/null
++++ b/chrome/browser/lookalikes/lt_lookalike_blocking_page.cc
+@@ -0,0 +1,48 @@
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this
++// file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++#include "chrome/browser/lookalikes/lt_lookalike_blocking_page.h"
++
++#include <utility>
++
++#include "base/values.h"
++#include "chrome/grit/generated_resources.h"
++#include "components/security_interstitials/content/security_interstitial_controller_client.h"
++#include "ui/base/l10n/l10n_util.h"
++
++LtLookalikeBlockingPage::LtLookalikeBlockingPage(
++    content::WebContents* web_contents,
++    const GURL& safe_url,
++    const GURL& request_url,
++    ukm::SourceId source_id,
++    lookalikes::LookalikeUrlMatchType match_type,
++    bool triggered_by_initial_url,
++    bool neutral,
++    std::unique_ptr<
++        security_interstitials::SecurityInterstitialControllerClient>
++        controller)
++    : LookalikeUrlBlockingPage(web_contents,
++                               safe_url,
++                               request_url,
++                               source_id,
++                               match_type,
++                               /*is_signed_exchange=*/false,
++                               triggered_by_initial_url,
++                               std::move(controller)),
++      neutral_(neutral) {}
++
++LtLookalikeBlockingPage::~LtLookalikeBlockingPage() = default;
++
++void LtLookalikeBlockingPage::PopulateInterstitialStrings(
++    base::DictValue& load_time_data) {
++  LookalikeUrlBlockingPage::PopulateInterstitialStrings(load_time_data);
++  if (!neutral_) {
++    return;
++  }
++  load_time_data.Set(
++      "heading", l10n_util::GetStringUTF16(IDS_LT_LOOKALIKE_NEUTRAL_HEADING));
++  load_time_data.Set(
++      "primaryParagraph",
++      l10n_util::GetStringUTF16(IDS_LT_LOOKALIKE_NEUTRAL_PARAGRAPH));
++}

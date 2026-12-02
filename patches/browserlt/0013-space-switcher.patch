@@ -82,27 +82,71 @@
 #  - many Spaces (more rows than fit), right-to-left layout;
 #  - the phone-home, adblock and memory tests were not run again for this.
 # Command bar (plan 1c, patch 0015): generated_resources.grd also includes command_bar_strings.grdp, next to lt_strings.grdp, so that line is in this patch.
+# Lookalike warning (patch 0016): generated_resources.grd also includes lookalike_warning_strings.grdp, and the .gritdeps lists it, next to this patch's lt_strings.grdp lines, so both are here.
+# 2026-12-02, Chromium's tab group interface in a window that shows Spaces
+# (SpaceService::ShowsSpaces()), hidden with the owner's approval:
+#  - chrome/browser/ui/views/tabs/common/tab_group_view.{h,cc} and
+#    tab_group_view_layout.cc: TabGroupView::HidesHeaders(), true for a
+#    Space's own group (SpaceService::IsSpaceGroup()) in the vertical tab
+#    strip of such a window. The group header (the Space's name, the group
+#    menu) and the "Unfocus" button are not drawn and take no room.
+#    The switcher does their job, and Unfocus only made the window leave the
+#    Space and come back. The view checks again on every change the Spaces
+#    service reports. Hidden views cannot take focus and are not in the
+#    accessibility tree, so the keyboard and screen readers go from tab to tab
+#    without them. A group the user made inside such a window keeps its
+#    header (rename, colour, collapse, close, the editor bubble's anchor) and
+#    its Unfocus button. A horizontal tab strip is unchanged.
+#  - chrome/browser/ui/views/bookmarks/bookmark_bar_view.{h,cc}: the saved tab
+#    groups bar (the chips and the button with every group) is hidden in such
+#    a window whatever bookmark_bar.show_tab_groups says, and comes back when
+#    the window stops showing Spaces. Its chips repeated the Spaces (each
+#    Space's group is a saved tab group; see patch 0010 for the duplicates).
+#    chrome/browser/ui/bookmarks/bookmark_bar_controller.cc: saved tab groups
+#    no longer bring the bookmark bar up on a new tab page in such a window
+#    (it would be empty there).
+#  - one dep on //chrome/browser/browserlt/spaces in each of
+#    chrome/browser/ui/views/tabs/common, chrome/browser/ui/views/bookmarks
+#    and chrome/browser/ui/bookmarks (the :impl targets). They rely on the
+#    spaces target never depending on any of these three (gn has no cycle
+#    today; spaces/BUILD.gn, patch 0010, says so).
+#  Windows without Spaces are unchanged.
+#  Debug page: "window"."ui"."chromium_views" counts, per class
+#  (TabGroupHeaderView, TabGroupUnfocusButton, SavedTabGroupBar,
+#  BookmarkBarView, TabView), the views in the window, those set visible
+#  themselves, those drawn, and those of them a screen reader or the keyboard
+#  can reach.
+#  Verified 2026-12-02 (out/Default build): tests/spaces/spaces_macos.py runs
+#  7 and 8 (in a Spaces window no header or Unfocus button is drawn or
+#  reachable, no saved tab groups bar, tabs reachable; a group the user makes
+#  there keeps its header; an untouched window and a second window keep
+#  header and bar). Not tested: the Unfocus button of a user's group.
 --- a/chrome/app/generated_resources.grd
 +++ b/chrome/app/generated_resources.grd
-@@ -361,6 +361,12 @@
+@@ -361,7 +361,16 @@
  
        <!-- Skills specific strings -->
        <part file="skills_strings.grdp" />
 +
 +      <!-- BrowserLT: strings of LT's own interface -->
 +      <part file="lt_strings.grdp" />
-+
+ 
 +      <!-- BrowserLT: strings of the command bar -->
 +      <part file="command_bar_strings.grdp" />
- 
++
++      <!-- BrowserLT: strings of the lookalike warning's Settings block -->
++      <part file="lookalike_warning_strings.grdp" />
++
        <!-- Strings that are only used when VR devices are supported -->
        <if expr="enable_vr">
+         <part file="vr_strings.grdp" />
 --- a/chrome/app/generated_resources.grd.gritdeps
 +++ b/chrome/app/generated_resources.grd.gritdeps
-@@ -10,6 +10,7 @@
+@@ -11,6 +11,8 @@
  chrome/app/extensions_strings.grdp
  chrome/app/glic_strings.grdp
  chrome/app/gmc_strings.grdp
++chrome/app/lookalike_warning_strings.grdp
 +chrome/app/lt_strings.grdp
  chrome/app/media_live_preview_strings.grdp
  chrome/app/media_router_strings.grdp
@@ -231,7 +275,7 @@
 +}
 --- /dev/null
 +++ b/chrome/browser/browserlt/sidebar/space_switcher_view.cc
-@@ -0,0 +1,623 @@
+@@ -0,0 +1,676 @@
 +// This Source Code Form is subject to the terms of the Mozilla Public
 +// License, v. 2.0. If a copy of the MPL was not distributed with this
 +// file, You can obtain one at https://mozilla.org/MPL/2.0/.
@@ -239,9 +283,12 @@
 +#include "chrome/browser/browserlt/sidebar/space_switcher_view.h"
 +
 +#include <algorithm>
++#include <array>
 +#include <climits>
 +#include <map>
++#include <string>
 +#include <utility>
++#include <vector>
 +
 +#include "base/functional/bind.h"
 +#include "base/location.h"
@@ -334,6 +381,52 @@
 +  list.Append(bounds.width());
 +  list.Append(bounds.height());
 +  return list;
++}
++
++// For the debug page: the views of Chromium's own that a window showing
++// Spaces hides (the tab group header, the unfocus button, the saved tab
++// groups bar; see TabGroupView::HidesHeaders() and BookmarkBarView), found
++// by class name anywhere in `root`. Per class: how many there are, how many
++// are set visible themselves (whatever their parents are), how many are
++// drawn, and how many of those a screen reader or the keyboard can reach.
++base::DictValue DescribeChromiumViews(const views::View* root) {
++  static constexpr const char* kClasses[] = {
++      "TabGroupHeaderView", "TabGroupUnfocusButton", "SavedTabGroupBar",
++      "BookmarkBarView", "TabView"};
++  std::map<std::string, std::array<int, 4>> counts;
++  std::vector<const views::View*> todo = {root};
++  while (!todo.empty()) {
++    const views::View* const view = todo.back();
++    todo.pop_back();
++    const std::string name(view->GetClassName());
++    if (std::ranges::find(kClasses, name) != std::end(kClasses)) {
++      std::array<int, 4>& count = counts[name];
++      ++count[0];
++      if (view->GetVisible()) {
++        ++count[3];
++      }
++      if (view->IsDrawn()) {
++        ++count[1];
++        if (view->GetViewAccessibility().IsAccessibilityFocusable()) {
++          ++count[2];
++        }
++      }
++    }
++    for (const views::View* child : view->children()) {
++      todo.push_back(child);
++    }
++  }
++  base::DictValue answer;
++  for (const char* const name : kClasses) {
++    const std::array<int, 4> count = counts[name];
++    base::DictValue dict;
++    dict.Set("count", count[0]);
++    dict.Set("visible", count[3]);
++    dict.Set("drawn", count[1]);
++    dict.Set("focusable", count[2]);
++    answer.Set(name, std::move(dict));
++  }
++  return answer;
 +}
 +
 +}  // namespace
@@ -848,6 +941,10 @@
 +  plus.Set("bounds", BoundsInWindow(plus_));
 +  switcher.Set("plus", std::move(plus));
 +  answer.Set("switcher", std::move(switcher));
++  if (GetWidget()) {
++    answer.Set("chromium_views",
++               DescribeChromiumViews(GetWidget()->GetRootView()));
++  }
 +  return answer;
 +}
 +
@@ -1007,3 +1104,278 @@
 +}  // namespace browserlt
 +
 +#endif  // CHROME_BROWSER_BROWSERLT_SIDEBAR_SPACE_SWITCHER_VIEW_H_
+--- a/chrome/browser/ui/bookmarks/BUILD.gn
++++ b/chrome/browser/ui/bookmarks/BUILD.gn
+@@ -73,6 +73,7 @@
+     "//chrome/browser:browser_features",
+     "//chrome/browser:defaults",
+     "//chrome/browser/bookmarks",
++    "//chrome/browser/browserlt/spaces",
+     "//chrome/browser/enterprise/isolated_mode",
+     "//chrome/browser/page_load_metrics",
+     "//chrome/browser/prefs",
+--- a/chrome/browser/ui/bookmarks/bookmark_bar_controller.cc
++++ b/chrome/browser/ui/bookmarks/bookmark_bar_controller.cc
+@@ -8,6 +8,8 @@
+ #include "base/feature_list.h"
+ #include "base/types/to_address.h"
+ #include "chrome/browser/bookmarks/bookmark_model_factory.h"
++#include "chrome/browser/browserlt/spaces/space_service.h"
++#include "chrome/browser/browserlt/spaces/space_service_factory.h"
+ #include "chrome/browser/defaults.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/search/search.h"
+@@ -278,9 +280,15 @@
+ 
+   tab_groups::TabGroupSyncService* tab_group_service =
+       tab_groups::TabGroupSyncServiceFactory::GetForProfile(profile);
++  // BrowserLT: a window that shows Spaces hides the saved tab groups (see
++  // BookmarkBarView), so they do not bring the bar up on a new tab page.
++  const browserlt::SpaceService* const space_service =
++      browserlt::SpaceServiceFactory::GetForProfile(profile);
+   const bool has_saved_tab_groups =
+       tab_group_service && !tab_group_service->GetAllGroups().empty() &&
+-      chrome::ShouldShowTabGroupsInBookmarkBar(profile);
++      chrome::ShouldShowTabGroupsInBookmarkBar(profile) &&
++      !(space_service &&
++        space_service->ShowsSpaces(base::to_address(browser_)));
+ 
+   // The bookmark bar is only shown if the user has added something to it.
+   if (!has_bookmarks && !has_saved_tab_groups) {
+--- a/chrome/browser/ui/views/bookmarks/BUILD.gn
++++ b/chrome/browser/ui/views/bookmarks/BUILD.gn
+@@ -93,6 +93,7 @@
+     "//chrome/app/vector_icons",
+     "//chrome/browser:browser_features",
+     "//chrome/browser/bookmarks",
++    "//chrome/browser/browserlt/spaces",
+     "//chrome/browser/commerce",
+     "//chrome/browser/favicon",
+     "//chrome/browser/feature_engagement",
+--- a/chrome/browser/ui/views/bookmarks/bookmark_bar_view.cc
++++ b/chrome/browser/ui/views/bookmarks/bookmark_bar_view.cc
+@@ -37,6 +37,8 @@
+ #include "chrome/browser/bookmarks/bookmark_parent_folder.h"
+ #include "chrome/browser/bookmarks/managed_bookmark_service_factory.h"
+ #include "chrome/browser/browser_features.h"
++#include "chrome/browser/browserlt/spaces/space_service.h"
++#include "chrome/browser/browserlt/spaces/space_service_factory.h"
+ #include "chrome/browser/browser_process.h"
+ #include "chrome/browser/favicon/favicon_utils.h"
+ #include "chrome/browser/page_load_metrics/chrome_navigation_initiator.h"
+@@ -1525,8 +1527,25 @@
+     saved_tab_group_bar_ =
+         AddChildView(std::make_unique<tab_groups::SavedTabGroupBar>(
+             browser_, animations_enabled));
+-    saved_tab_group_bar_->SetVisible(
+-        chrome::ShouldShowTabGroupsInBookmarkBar(browser_->GetProfile()));
++    // BrowserLT: hidden while the window shows Spaces, see
++    // saved_tab_groups_wanted_.
++    saved_tab_groups_wanted_ =
++        chrome::ShouldShowTabGroupsInBookmarkBar(browser_->GetProfile());
++    bool shows_spaces = false;
++    if (browserlt::SpaceService* const service =
++            browserlt::SpaceServiceFactory::GetForProfile(
++                browser_->GetProfile())) {
++      shows_spaces = service->ShowsSpaces(browser_);
++      spaces_changed_subscription_ =
++          service->RegisterChangedCallback(base::BindRepeating(
++              [](BookmarkBarView* view) {
++                view->SetSavedTabGroupsVisibility(
++                    view->saved_tab_groups_wanted_);
++              },
++              base::Unretained(this)));
++    }
++    saved_tab_group_bar_->SetVisible(saved_tab_groups_wanted_ &&
++                                     !shows_spaces);
+     saved_tab_groups_separator_view_ =
+         AddChildView(std::make_unique<ButtonSeparatorView>());
+     saved_tab_groups_separator_view_->SetVisible(true);
+@@ -2146,6 +2165,14 @@
+   if (!saved_tab_group_bar_) {
+     return;
+   }
++  // BrowserLT: see saved_tab_groups_wanted_.
++  saved_tab_groups_wanted_ = visible;
++  if (const browserlt::SpaceService* const service =
++          browserlt::SpaceServiceFactory::GetForProfile(
++              browser_->GetProfile());
++      service && service->ShowsSpaces(browser_)) {
++    visible = false;
++  }
+ 
+   // Only perform layout if required.
+   if (saved_tab_group_bar_->GetVisible() == visible) {
+--- a/chrome/browser/ui/views/bookmarks/bookmark_bar_view.h
++++ b/chrome/browser/ui/views/bookmarks/bookmark_bar_view.h
+@@ -10,6 +10,7 @@
+ #include <string_view>
+ #include <utility>
+ 
++#include "base/callback_list.h"
+ #include "base/functional/callback_forward.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/weak_ptr.h"
+@@ -456,6 +457,14 @@
+ 
+   // Saved Tab Group section
+   raw_ptr<tab_groups::SavedTabGroupBar> saved_tab_group_bar_ = nullptr;
++  // BrowserLT: whether the saved tab group section should be shown as far as
++  // Chromium is concerned (the last SetSavedTabGroupsVisibility()). It is
++  // hidden anyway in a window that shows Spaces
++  // (browserlt::SpaceService::ShowsSpaces()): the Spaces' own tab groups are
++  // saved tab groups too, and their chips repeat what the Space switcher
++  // shows.
++  bool saved_tab_groups_wanted_ = false;
++  base::CallbackListSubscription spaces_changed_subscription_;
+ 
+   // Shows the "Other Bookmarks" folder button.
+   raw_ptr<views::MenuButton> all_bookmarks_button_ = nullptr;
+--- a/chrome/browser/ui/views/tabs/common/BUILD.gn
++++ b/chrome/browser/ui/views/tabs/common/BUILD.gn
+@@ -93,6 +93,7 @@
+     "//cc/paint",
+     "//chrome/app/theme:theme_resources",
+     "//chrome/browser:primitives",
++    "//chrome/browser/browserlt/spaces",
+     "//chrome/browser/dictation",
+     "//chrome/browser/glic",
+     "//chrome/browser/glic/browser_ui:glow",
+--- a/chrome/browser/ui/views/tabs/common/tab_group_view.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_group_view.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "chrome/browser/ui/views/tabs/common/tab_group_view.h"
+ 
++#include "chrome/browser/browserlt/spaces/space_service.h"
++#include "chrome/browser/browserlt/spaces/space_service_factory.h"
+ #include "chrome/browser/ui/browser_commands.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_features.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+@@ -124,12 +126,45 @@
+   paint_as_active_subscription_ =
+       GetWidget()->RegisterPaintAsActiveChangedCallback(base::BindRepeating(
+           &TabGroupView::OnDataChanged, base::Unretained(this)));
++  // BrowserLT: see HidesHeaders().
++  BrowserView* const browser_view =
++      collection_node_ && collection_node_->GetController()
++          ? collection_node_->GetController()->GetBrowserView()
++          : nullptr;
++  if (browser_view && orientation_ == TabStripOrientation::kVertical) {
++    if (browserlt::SpaceService* const service =
++            browserlt::SpaceServiceFactory::GetForProfile(
++                browser_view->browser()->GetProfile())) {
++      spaces_changed_subscription_ = service->RegisterChangedCallback(
++          base::BindRepeating(&TabGroupView::OnDataChanged,
++                              base::Unretained(this)));
++    }
++  }
++  OnDataChanged();
+ }
+ 
+ void TabGroupView::RemovedFromWidget() {
+   paint_as_active_subscription_ = {};
++  spaces_changed_subscription_ = {};
+ }
+ 
++bool TabGroupView::HidesHeaders() const {
++  if (orientation_ != TabStripOrientation::kVertical || !collection_node_ ||
++      !collection_node_->GetController()) {
++    return false;
++  }
++  BrowserView* const browser_view =
++      collection_node_->GetController()->GetBrowserView();
++  if (!browser_view) {
++    return false;
++  }
++  const browserlt::SpaceService* const service =
++      browserlt::SpaceServiceFactory::GetForProfile(
++          browser_view->browser()->GetProfile());
++  return service && service->ShowsSpaces(browser_view->browser()) &&
++         service->IsSpaceGroup(GetTabGroupFromNode(collection_node_)->id());
++}
++
+ void TabGroupView::OnThemeChanged() {
+   views::View::OnThemeChanged();
+   OnDataChanged();
+@@ -315,11 +350,13 @@
+       tab_group_data_observer_->tab_group_data();
+   is_ephemeral_ = GetTabGroupFromNode(collection_node_)->is_ephemeral();
+   tab_group_visual_data_ = tab_group_data.visual_data;
++  const bool hides_headers = HidesHeaders();  // BrowserLT
+   if (unfocus_header_) {
+-    unfocus_header_->SetVisible(IsGroupFocused());
++    unfocus_header_->SetVisible(IsGroupFocused() && !hides_headers);
+     unfocus_header_->SetGroupColorData(tab_group_visual_data_.color(),
+                                        is_ephemeral_);
+   }
++  group_header_->SetVisible(!hides_headers);
+   group_header_->OnDataChanged(tab_group_data);
+ 
+   // If the tab group is not collapsed update child visibility immediately. This
+--- a/chrome/browser/ui/views/tabs/common/tab_group_view.h
++++ b/chrome/browser/ui/views/tabs/common/tab_group_view.h
+@@ -110,6 +110,13 @@
+   // size than inactive tabs before the container scrolls.
+   int GetCrossoverWidth() const;
+ 
++  // BrowserLT: true for a Space's own group (browserlt::SpaceService::
++  // IsSpaceGroup()) in a vertical tab strip of a window that shows Spaces
++  // (ShowsSpaces()). Its header and unfocus button are hidden: the Space
++  // switcher shows and changes the Space, and the unfocus button only left
++  // the Space for a moment. A group the user made keeps both.
++  bool HidesHeaders() const;
++
+  private:
+   friend class TabGroupViewLayout;
+ 
+@@ -156,6 +163,9 @@
+   base::CallbackListSubscription tab_group_data_changed_subscription_;
+   base::CallbackListSubscription node_destroyed_subscription_;
+   base::CallbackListSubscription paint_as_active_subscription_;
++  // BrowserLT: runs OnDataChanged() when the window starts or stops showing
++  // Spaces.
++  base::CallbackListSubscription spaces_changed_subscription_;
+ };
+ 
+ #endif  // CHROME_BROWSER_UI_VIEWS_TABS_COMMON_TAB_GROUP_VIEW_H_
+--- a/chrome/browser/ui/views/tabs/common/tab_group_view_layout.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_group_view_layout.cc
+@@ -85,8 +85,12 @@
+         GetLayoutConstant(LayoutConstant::kVerticalTabStripHorizontalPadding));
+   }
+ 
++  // BrowserLT: in a window that shows Spaces neither the unfocus button nor
++  // the group header is shown, and they take no room (TabGroupView::
++  // HidesHeaders()).
++  const bool hides_headers = tab_group_view->HidesHeaders();
+   if (tab_group_view->unfocus_header_) {
+-    if (tab_group_view->IsGroupFocused()) {
++    if (tab_group_view->IsGroupFocused() && !hides_headers) {
+       gfx::Rect unfocus_bounds;
+       unfocus_bounds.set_x(header_bounds.x());
+       unfocus_bounds.set_y(height);
+@@ -113,12 +117,17 @@
+     header_bounds.set_width(size_bounds.width().value() - header_bounds.x());
+   }
+ 
+-  layouts.child_layouts.emplace_back(
+-      tab_group_view->group_header_.get(),
+-      tab_group_view->group_header_->GetVisible(), header_bounds);
+-
+-  height +=
+-      header_bounds.height() + kGroupHeaderVerticalMargin + kTabVerticalPadding;
++  if (hides_headers) {
++    header_bounds.set_height(0);
++    layouts.child_layouts.emplace_back(tab_group_view->group_header_.get(),
++                                       false, header_bounds);
++  } else {
++    layouts.child_layouts.emplace_back(
++        tab_group_view->group_header_.get(),
++        tab_group_view->group_header_->GetVisible(), header_bounds);
++    height += header_bounds.height() + kGroupHeaderVerticalMargin +
++              kTabVerticalPadding;
++  }
+   width = std::max(width, header_bounds.width());
+ 
+   // If the tab strip is not collapsed then the group line is below and left
