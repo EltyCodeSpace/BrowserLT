@@ -227,6 +227,7 @@
 #    real "Restore" button, a restore with two windows, Spaces with equal
 #    names, a crash between the two writes. The debug page also reports
 #    "discarded" per tab now (for tests/spaces/sleeping_macos.py).
+#    It reports "title" and "favicon_url" per tab too (for tests/sleeping/sleep_restore_macos.py).
 #    Sleeping tabs (Task 3 Step 4), same day, tests/spaces/sleeping_macos.py,
 #    960 s, two browsers side by side: PASS (36 checks). Preference off: an
 #    ordinary tab and the put-away pinned tab of the hidden Space, and an
@@ -2371,7 +2372,7 @@
 +}  // namespace browserlt
 --- /dev/null
 +++ b/chrome/browser/browserlt/spaces/spaces_internals_source.cc
-@@ -0,0 +1,346 @@
+@@ -0,0 +1,357 @@
 +// This Source Code Form is subject to the terms of the Mozilla Public
 +// License, v. 2.0. If a copy of the MPL was not distributed with this
 +// file, You can obtain one at https://mozilla.org/MPL/2.0/.
@@ -2413,6 +2414,9 @@
 +#include "components/tabs/public/tab_group.h"
 +#include "components/tabs/public/tab_interface.h"
 +#include "content/public/browser/browser_thread.h"
++#include "content/public/browser/favicon_status.h"
++#include "content/public/browser/navigation_controller.h"
++#include "content/public/browser/navigation_entry.h"
 +#include "content/public/browser/web_contents.h"
 +#include "net/base/url_util.h"
 +#include "third_party/skia/include/core/SkColor.h"
@@ -2427,6 +2431,14 @@
 +  base::DictValue dict;
 +  dict.Set("url", tab->GetContents()->GetVisibleURL().spec());
 +  dict.Set("active", tab == tab_strip->GetActiveTab());
++  // What the tab strip shows for the tab, also while it sleeps: its title and
++  // the address of its icon on the last committed entry ("" when there is none
++  // yet; the icon is set once it has loaded).
++  dict.Set("title", base::UTF16ToUTF8(tab->GetContents()->GetTitle()));
++  content::NavigationEntry* const entry =
++      tab->GetContents()->GetController().GetLastCommittedEntry();
++  dict.Set("favicon_url",
++           entry ? entry->GetFavicon().url.spec() : std::string());
 +  // The storage the tab's page lives in; "" is the profile's own.
 +  dict.Set("storage", StorageOf(tab->GetContents()));
 +  return dict;

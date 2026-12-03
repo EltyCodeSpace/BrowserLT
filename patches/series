@@ -19,3 +19,4 @@ browserlt/0013-space-switcher.patch
 browserlt/0014-space-storage.patch
 browserlt/0015-command-bar.patch
 browserlt/0016-lookalike-warning.patch
+browserlt/0017-sleeping-tab-labels.patch

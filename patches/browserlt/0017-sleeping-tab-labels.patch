@@ -1,0 +1,152 @@
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+#
+# Name Memory Saver's three levels in Settings > Performance by their idle
+# time (issue #16). The levels were "Moderate", "Balanced (recommended)" and
+# "Maximum" with vague texts; nobody could tell how long a tab stays awake.
+# The times themselves (6 h / 4 h / 15 min, patch 0003 and
+# memory_saver_mode_policy.cc), the default level (the 15 minute one) and
+# Chromium's discard rules are unchanged.
+#  - chrome/app/settings_strings.grdp: the six messages
+#    IDS_SETTINGS_PERFORMANCE_MEMORY_SAVER_MODE_{CONSERVATIVE,MEDIUM,
+#    AGGRESSIVE}_{LABEL,DESCRIPTION} now read "After 6 hours" / "After 4
+#    hours" / "After 15 minutes (recommended)" and "Tabs you haven't used for
+#    N become inactive."; new IDS_SETTINGS_PERFORMANCE_MEMORY_SAVER_MODE_LT_
+#    EXEMPT_NOTE: "Pinned tabs in the Space you're using, tabs playing sound
+#    and tabs that update in the background, such as mail and chat, stay
+#    active. So do tabs you go back to often." (what Chromium's rules leave
+#    alone: pinned tabs, audible tabs, tabs with background activity, and tabs
+#    the user keeps coming back to; owner-approved wording).
+#  - chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc:
+#    the key memorySaverModeExemptNote for the new message.
+#  - chrome/browser/resources/settings/performance_page/memory_page.html.ts:
+#    #exemptNote, a plain line in the page flow inside cr-collapse
+#    #radioGroupCollapse after the radio group (so it shows only while Memory
+#    Saver is on, and a screen reader reads it as text, not as part of a radio
+#    button).
+#  - chrome/app/resources/generated_resources_nl.xtb: the Dutch of the seven
+#    messages ("Na 6 uur", "Na 4 uur", "Na 15 minuten (aanbevolen)", "Tabbladen
+#    die je N niet gebruikt, worden inactief.", "Vastgezette tabbladen, ...").
+#    Message ids come from the English text (grit's GenerateMessageId): a
+#    changed English text is a new id, so the old Dutch lines for the old texts
+#    stay in the file, unused. The seven ids were not in the file before.
+# The settings_localized_strings_provider.cc and generated_resources_nl.xtb
+# hunks are not next to lines of 0016, which edits the same files (the
+# privacy block's strings, far from the performance block).
+# Tested with tests/sleeping/settings_labels_macos.py (fresh profile, English
+# and Dutch, read from the page): the three labels and texts, the exempt line
+# (text, visible while Memory Saver is on, hidden after the toggle goes off,
+# not inside the radio group), the 15 minute level selected by default.
+--- a/chrome/app/settings_strings.grdp
++++ b/chrome/app/settings_strings.grdp
+@@ -1104,22 +1104,25 @@
+       Choose time range
+     </message>
+     <message name="IDS_SETTINGS_PERFORMANCE_MEMORY_SAVER_MODE_CONSERVATIVE_LABEL" desc="Label for the conservative memory saver aggressiveness option">
+-      Moderate
++      After 6 hours
+     </message>
+     <message name="IDS_SETTINGS_PERFORMANCE_MEMORY_SAVER_MODE_MEDIUM_LABEL" desc="Label for the medium memory saver aggressiveness option">
+-      Balanced (recommended)
++      After 4 hours
+     </message>
+     <message name="IDS_SETTINGS_PERFORMANCE_MEMORY_SAVER_MODE_AGGRESSIVE_LABEL" desc="Label for the aggressive memory saver aggressiveness option">
+-      Maximum
++      After 15 minutes (recommended)
+     </message>
+     <message name="IDS_SETTINGS_PERFORMANCE_MEMORY_SAVER_MODE_CONSERVATIVE_DESCRIPTION" desc="Description for the conservative memory saver aggressiveness option">
+-      Get moderate memory savings. Your tabs become inactive after a longer period of time.
++      Tabs you haven't used for 6 hours become inactive.
+     </message>
+     <message name="IDS_SETTINGS_PERFORMANCE_MEMORY_SAVER_MODE_MEDIUM_DESCRIPTION" desc="Description for the medium memory saver aggressiveness option">
+-      Get balanced memory savings. Your tabs become inactive after an optimal period of time.
++      Tabs you haven't used for 4 hours become inactive.
+     </message>
+     <message name="IDS_SETTINGS_PERFORMANCE_MEMORY_SAVER_MODE_AGGRESSIVE_DESCRIPTION" desc="Description for the aggressive memory saver aggressiveness option">
+-      Get maximum memory savings. Your tabs become inactive after a shorter period of time.
++      Tabs you haven't used for 15 minutes become inactive.
++    </message>
++    <message name="IDS_SETTINGS_PERFORMANCE_MEMORY_SAVER_MODE_LT_EXEMPT_NOTE" desc="BrowserLT: line under the memory saver options naming the tabs that never become inactive">
++      Pinned tabs in the Space you're using, tabs playing sound and tabs that update in the background, such as mail and chat, stay active. So do tabs you go back to often.
+     </message>
+     <message name="IDS_SETTINGS_PERFORMANCE_TAB_DISCARDING_EXCEPTIONS_ADD_BUTTON_ARIA_LABEL" desc="Accessibility label which will be read by screen readers when focusing the tab discarding exceptions list add button. Sites added to the list will not be discarded by memory saver.">
+       Add to the "always keep these sites active" list
+--- a/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
++++ b/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
+@@ -1297,6 +1297,9 @@
+        IDS_SETTINGS_PERFORMANCE_MEMORY_SAVER_MODE_MEDIUM_DESCRIPTION},
+       {"memorySaverModeAggressiveDescription",
+        IDS_SETTINGS_PERFORMANCE_MEMORY_SAVER_MODE_AGGRESSIVE_DESCRIPTION},
++      // BrowserLT: the tabs that never become inactive.
++      {"memorySaverModeExemptNote",
++       IDS_SETTINGS_PERFORMANCE_MEMORY_SAVER_MODE_LT_EXEMPT_NOTE},
+       {"batteryPageTitle", IDS_SETTINGS_PERFORMANCE_BATTERY_PAGE_TITLE},
+       {"batterySaverModeLabel",
+        IDS_SETTINGS_PERFORMANCE_BATTERY_SAVER_MODE_SETTING},
+--- a/chrome/browser/resources/settings/performance_page/memory_page.html.ts
++++ b/chrome/browser/resources/settings/performance_page/memory_page.html.ts
+@@ -53,6 +53,7 @@
+         </controlled-radio-button>
+       </settings-radio-group>
+     </div>
++    <div id="exemptNote" class="cr-row continuation cr-secondary-text">$i18n{memorySaverModeExemptNote}</div>
+   </cr-collapse>
+ </settings-section><!--_html_template_end_-->`;
+ }
+--- a/chrome/app/resources/generated_resources_nl.xtb
++++ b/chrome/app/resources/generated_resources_nl.xtb
+@@ -3208,6 +3208,7 @@
+ <translation id="3429271624041785769">Talen voor webcontent</translation>
+ <translation id="3429275422858276529">Stel een bookmark in voor deze pagina zodat je de pagina later makkelijk kunt terugvinden</translation>
+ <translation id="343084100869297747">Geïsoleerde web-apps volgen deze instelling automatisch</translation>
++<translation id="3431148195472388218">Vastgezette tabbladen in de Space die je gebruikt, tabbladen die geluid afspelen en tabbladen die op de achtergrond bijwerken, zoals mail en chat, blijven actief. Net als tabbladen waar je vaak naar teruggaat.</translation>
+ <translation id="3431530007831146102">Gebruik hoofdbewegingen om de muiscursor te bedienen</translation>
+ <translation id="3431715928297727378"><ph name="WINDOW_TITLE" /> - <ph name="MEMORY_VALUE" /> vrijgemaakt</translation>
+ <translation id="3432762828853624962">Shared Workers</translation>
+@@ -3722,6 +3723,7 @@
+ <translation id="3786834302860277193">Onderstreping bekijken voor compositietekst</translation>
+ <translation id="3786890785076278600">Statische regel</translation>
+ <translation id="3787434344076711519">Wachten op vertaling</translation>
++<translation id="3787950283150916122">Na 15 minuten (aanbevolen)</translation>
+ <translation id="3789432704615470433">SharePoint- en OneDrive-bestanden</translation>
+ <translation id="3789841737615482174">Installeren</translation>
+ <translation id="3790417903123637354">Er is iets misgegaan. Probeer het later opnieuw</translation>
+@@ -5026,6 +5028,7 @@
+ <translation id="4797314204379834752">Gebruik tabbladgroepen om taken in te delen, voor online winkelen en meer</translation>
+ <translation id="4799574323027833817">Er is geen beleid van kracht.</translation>
+ <translation id="479989351350248267">zoeken</translation>
++<translation id="4800476133833649371">Tabbladen die je 15 minuten niet gebruikt, worden inactief.</translation>
+ <translation id="4800709549856064659">Na <ph name="START_DATE" /></translation>
+ <translation id="4800839971935185386">Updates voor namen en iconen bekijken</translation>
+ <translation id="4801512016965057443">Mobiele dataroaming toestaan</translation>
+@@ -6551,6 +6554,7 @@
+ <translation id="5979353814339191480">Deze optie is van toepassing op Chromebooks met een dongle voor een data-abonnement of een mobiel netwerk, of bij tethering naar een draagbare hotspot</translation>
+ <translation id="5979421442488174909">&amp;Vertalen naar het <ph name="LANGUAGE" /></translation>
+ <translation id="5979469435153841984">Als je een bookmark wilt instellen voor een pagina, klik je op de ster in de adresbalk</translation>
++<translation id="5982257225359163215">Tabbladen die je 4 uur niet gebruikt, worden inactief.</translation>
+ <translation id="5982578203375898585">Downloads tonen als ze klaar zijn</translation>
+ <translation id="5983716913605894570">Genereren…</translation>
+ <translation id="5984222099446776634">Recent bezocht</translation>
+@@ -9273,6 +9277,7 @@
+ <translation id="8052218774860457016">Browsersynchronisatie beheren</translation>
+ <translation id="8052898407431791827">Gekopieerd naar klembord</translation>
+ <translation id="8052944601017749068">Importeren naar <ph name="CERT_GROUP" /></translation>
++<translation id="8053179163026710923">Tabbladen die je 6 uur niet gebruikt, worden inactief.</translation>
+ <translation id="8053390638574070785">Laad pagina opnieuw</translation>
+ <translation id="8054500940978949009">Toegestaan. Zet <ph name="LINK_BEGIN" />microfoontoegang voor het systeem<ph name="LINK_END" /> aan.</translation>
+ <translation id="8054517699425078995">Dit type bestand kan schade toebrengen aan je apparaat. Wil je <ph name="FILE_NAME" /> toch blijven gebruiken?</translation>
+@@ -9354,6 +9359,7 @@
+ <translation id="8110393529211831722">Het abonnement is alleen op dit apparaat geïnstalleerd en wordt niet gesynchroniseerd met andere apparaten onder je account. <ph name="LINK_BEGIN" />Meer informatie<ph name="LINK_END" /></translation>
+ <translation id="8110489095782891123">Contactenlijst downloaden...</translation>
+ <translation id="8110781914702267195">Ga naar Google Wallet om je <ph name="BEGIN_LINK1" />voorkeuren voor gegevens en privacy<ph name="END_LINK1" /> te beheren of <ph name="BEGIN_LINK2" />betaalmethoden<ph name="END_LINK2" /> en <ph name="BEGIN_LINK3" />kaarten<ph name="END_LINK3" /> zoals klantenkaarten te beheren</translation>
++<translation id="8112108754129876179">Na 4 uur</translation>
+ <translation id="8114925369073821854">Microfoonrechten voor <ph name="APP_NAME" /></translation>
+ <translation id="8116497846156149">Vraag je ouder om goedkeuring</translation>
+ <translation id="8118276691321086429"><ph name="PASSWORD_MANAGER_BRAND" /> onthoudt hoe je bent ingelogd en logt je automatisch in als dat mogelijk is. Als dit uitstaat, word je elke keer om bevestiging gevraagd.</translation>
+@@ -9714,6 +9720,7 @@
+ <translation id="8387157483437834731">Wachtwoord gewijzigd</translation>
+ <translation id="8387361103813440603">Geen toestemming om je locatie te zien</translation>
+ <translation id="8387617938027387193">Verifiëren dat jij het bent</translation>
++<translation id="8389302770746446664">Na 6 uur</translation>
+ <translation id="8389492867173948260">Hiermee kan deze extensie al je gegevens lezen en wijzigen op de websites die je bezoekt:</translation>
+ <translation id="8390449457866780408">Server niet beschikbaar.</translation>
+ <translation id="8391172837960094276"><ph name="BEGIN_LINK" />Laat verifiëren dat jij het bent<ph name="END_LINK" /> om je wachtwoorden te bekijken en te beheren.</translation>
