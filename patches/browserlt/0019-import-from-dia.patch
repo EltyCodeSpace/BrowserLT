@@ -1,0 +1,841 @@
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+#
+# Import from Dia. Settings > Import bookmarks and settings lists each profile
+# of the Dia browser as "Dia — <profile name>" and imports its history and
+# bookmarks, plus a bookmarks folder "Extensions from Dia" with one Chrome Web
+# Store link per extension the profile had, so they can be reinstalled (the
+# store links need 0018). Dia's tabs, Spaces and passwords stay out: they are
+# encrypted with Dia's key.
+#  - components/user_data_importer/common/importer_type.h: TYPE_DIA = 7 (macOS).
+#  - chrome/common/importer/profile_import_process_param_traits_macros.h: on
+#    macOS the IPC enum check allows up to TYPE_DIA (it stopped at
+#    TYPE_BOOKMARKS_FILE, so a Dia source would fail validation on its way to
+#    the utility process).
+#  - chrome/browser/importer/importer_list.cc: DetectDiaProfiles, after Safari
+#    and Firefox and before the bookmarks-file entry (the dialog treats the
+#    last entry as "choose a file"), and only for the import dialog
+#    (include_interactive_profiles), never for the first run's automatic
+#    import: nothing of Dia is read unless the user opens the dialog. Reads
+#    only <Dia>/User Data/Local State: profile.info_cache, in the order of
+#    profile.profiles_order (others follow in key order); one entry per
+#    profile folder that exists (keys that are not a single folder name are
+#    skipped, and so are profiles whose info_cache entry says is_ephemeral or
+#    is_omitted_from_profile_list); the name from info_cache, else the folder
+#    name; source_path the
+#    profile folder; history and bookmarks. The switch
+#    --browserlt-dia-user-data-dir=<folder> replaces
+#    ~/Library/Application Support/Dia/User Data; it is for tests only, so they
+#    use a made-up Dia profile.
+#  - chrome/utility/importer/dia_importer.{h,cc} (new; BUILD.gn, macOS) and
+#    importer_creator.cc: the importer, in the utility process like Firefox's.
+#    History: copies History, with History-journal and History-wal when they
+#    are there, to a temporary folder (Dia keeps History open and locked while
+#    it runs; the copy ignores SQLite's advisory locks, and a commit in
+#    progress leaves pages in History whose originals are in the journal).
+#    History's size and mtime are compared before and after the copy, and the
+#    copy is taken again (up to three times) when they changed, or when a
+#    History-journal or History-wal that still exists could not be copied. The copy is
+#    opened read-only, and normally should SQLite refuse that (a hot journal
+#    to roll back, a log to apply: on the importer's own copy). Reads `urls`
+#    rows with hidden = 0 (url, title, visit_count and typed_count clamped to
+#    >= 0, last_visit_time; http, https and file only) and checks the query
+#    ran to the end (Statement::Succeeded); otherwise the copy is taken once
+#    more, and if that fails too no history is imported (logged) rather than
+#    part of it. Rows go to the bridge with VISIT_SOURCE_FIREFOX_IMPORTED
+#    (history::VisitSource has no Dia value and adding one would change the
+#    history database code); the copy is deleted. sql::Database tags must be
+#    listed in sql/histograms.xml, so Firefox's importer tag is reused.
+#    Bookmarks: the Bookmarks JSON, roots bookmark_bar (as toolbar entries,
+#    like Safari's), other (straight into the import folder) and synced (in a
+#    folder of its name), with their folder paths; empty folders too. The URL
+#    filter is deliberately the Firefox importer's: chrome://, about: and
+#    extension pages are skipped, javascript:, data: and file: bookmarks are
+#    imported as the user's own data. The import folder, used when LT's
+#    bookmarks bar is not empty, is named like the source ("Dia — Work"), so
+#    imports of several profiles stay apart.
+#    Extensions: each folder in Extensions/ whose name is an extension ID
+#    (32 characters a-p), except Chromium's own (web store app, PDF viewer,
+#    store payments helper), becomes a link
+#    https://chromewebstore.google.com/detail/<id> in "Extensions from Dia",
+#    named by the manifest "name" of the highest version folder
+#    ("<version>_<n>", compared as versions), or by the ID for a missing or
+#    "__MSG_...__" name; sorted by name. All bookmarks go to the bridge in one
+#    call. A missing file is skipped, not an error; each chosen item is still
+#    started and ended, so an empty profile ends as a success.
+#  - chrome/browser/importer/importer_uma.cc: TYPE_DIA counts as unknown (the
+#    switch has no default case).
+#  - chrome/browser/importer/external_process_importer_client.cc: the folder
+#    name string goes to the utility process with the importer's other strings.
+#  - chrome/app/generated_resources.grd: IDS_IMPORT_FROM_DIA "Dia — $1",
+#    translateable="false" (the same in every language).
+#  - chrome/app/bookmarks_strings.grdp: IDS_BOOKMARK_GROUP_EXTENSIONS_FROM_DIA
+#    "Extensions from Dia"; chrome/app/resources/generated_resources_nl.xtb: its
+#    Dutch "Extensies uit Dia" (id 2955014870843647587 from grit's
+#    GenerateMessageId; the id was not in the file before). The xtb hunk is not
+#    next to lines of 0016 or 0017; the grd hunk is far from 0013's.
+# Tested with tests/import/dia_import_macos.py (made-up Dia folder built by
+# tests/import/dia_fixture.py, fresh profile, English and Dutch): the dialog's
+# list and order (profiles_order, not key order), a listed profile without a
+# folder, an ephemeral one and an omitted one left out, the history rows shown in chrome://history with their
+# titles and not the hidden one, the bookmarks with their nested folders (and
+# the import folder named "Dia — Work"), the
+# extension folder with exactly two store links (one named by its newest
+# manifest, the __MSG_ one by its ID, none for the component extension), the
+# source History unchanged (bytes and mtime, imported while the test held a
+# shared read lock on it), a History caught mid-commit (uncommitted pages in
+# the file, a hot History-journal beside it) that imports only the committed
+# rows and stays unchanged, and an import of a profile with no History and no
+# Bookmarks that ends in success and adds nothing.
+# Not exercised: History in WAL mode (the History-wal copy and its replay in the
+# copy), the stat-change retry (no test changes History while it is copied), the
+# "History could not be read; no history imported" fallback, and real
+# Chromium's persistent History-journal of 0 bytes (journal_mode TRUNCATE): the
+# code copies it like any journal and SQLite reads a zero-byte journal as not
+# hot, but the fixture's journal is a hot one with content.
+--- a/chrome/app/bookmarks_strings.grdp
++++ b/chrome/app/bookmarks_strings.grdp
+@@ -21,6 +21,9 @@
+     <message name="IDS_BOOKMARK_GROUP" desc="The group name of bookmarks imported from a file">
+       Imported
+     </message>
++    <message name="IDS_BOOKMARK_GROUP_EXTENSIONS_FROM_DIA" desc="The name of the bookmarks folder that holds one Chrome Web Store link per extension a Dia browser profile had, created when importing from Dia">
++      Extensions from Dia
++    </message>
+     <message name="IDS_UNNAMED_BOOKMARK_BUTTON_ACCESSIBLE_NAME" desc="Accessible name for unnamed bookmark buttons. Provides something to screen readers.">
+       Unnamed bookmark for <ph name="url">$1<ex>https://example.com</ex></ph>
+     </message>
+--- a/chrome/app/generated_resources.grd
++++ b/chrome/app/generated_resources.grd
+@@ -11853,6 +11853,9 @@
+         <message name="IDS_IMPORT_FROM_SAFARI" desc="browser combo box: Safari">
+           Safari
+         </message>
++        <message name="IDS_IMPORT_FROM_DIA" desc="browser combo box: one profile of the Dia browser, followed by the profile's name" translateable="false">
++          Dia — <ph name="PROFILE_NAME">$1<ex>Work</ex></ph>
++        </message>
+         <message name="IDS_IMPORT_FROM_BOOKMARKS_HTML_FILE" desc="browser combo box: Bookmarks HTML File">
+           Bookmarks HTML File
+         </message>
+--- a/chrome/app/resources/generated_resources_nl.xtb
++++ b/chrome/app/resources/generated_resources_nl.xtb
+@@ -2577,6 +2577,7 @@
+ <translation id="2952552057375331929">Link openen in geïsoleerd venster</translation>
+ <translation id="2953218713108551165">Meldingen niet toegestaan voor <ph name="SITE" />. Dit wordt volgende keer opnieuw gevraagd.</translation>
+ <translation id="2954777802959138493">Kan de updaterstatus niet opvragen.</translation>
++<translation id="2955014870843647587">Extensies uit Dia</translation>
+ <translation id="2955048943983973430">Gerelateerde Google-services</translation>
+ <translation id="2956070239128776395">Onderliggende sectie in groep: <ph name="ERROR_LINE" /></translation>
+ <translation id="2957124229512318478">Zet de ontwikkelaarsmodus aan om deze extensie te gebruiken. De extensie kan niet worden beoordeeld door de Chrome Web Store.</translation>
+--- a/chrome/browser/importer/external_process_importer_client.cc
++++ b/chrome/browser/importer/external_process_importer_client.cc
+@@ -69,6 +69,9 @@
+   localized_strings.try_emplace(
+       IDS_BOOKMARK_BAR_FOLDER_NAME,
+       l10n_util::GetStringUTF8(IDS_BOOKMARK_BAR_FOLDER_NAME));
++  localized_strings.try_emplace(
++      IDS_BOOKMARK_GROUP_EXTENSIONS_FROM_DIA,
++      l10n_util::GetStringUTF8(IDS_BOOKMARK_GROUP_EXTENSIONS_FROM_DIA));
+ 
+   mojo::PendingRemote<user_data_importer::mojom::BookmarkHtmlParser>
+       bookmark_html_parser;
+--- a/chrome/browser/importer/importer_list.cc
++++ b/chrome/browser/importer/importer_list.cc
+@@ -6,6 +6,8 @@
+ 
+ #include <stdint.h>
+ 
++#include <algorithm>
++
+ #include "base/functional/bind.h"
+ #include "base/task/task_traits.h"
+ #include "base/task/thread_pool.h"
+@@ -20,6 +22,11 @@
+ 
+ #if BUILDFLAG(IS_MAC)
+ #include "base/apple/foundation_util.h"
++#include "base/command_line.h"
++#include "base/files/file_util.h"
++#include "base/json/json_file_value_serializer.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/values.h"
+ #include "chrome/common/importer/safari_importer_utils.h"
+ #endif
+ 
+@@ -88,6 +95,98 @@
+   safari.services_supported = items;
+   profiles->push_back(safari);
+ }
++
++// LT Browser: the profiles of the Dia browser. Dia is Chromium-based: its user
++// data folder has a "Local State" file that names every profile folder. Only
++// Local State is read here, and only whether each profile folder exists is
++// checked; the profile's files are read by DiaImporter once the user imports.
++//
++// The switch --browserlt-dia-user-data-dir=<folder> replaces Dia's user data
++// folder. It exists for tests (tests/import/dia_import_macos.py), so they use
++// a made-up Dia profile and never the user's own.
++constexpr char kDiaUserDataDirSwitch[] = "browserlt-dia-user-data-dir";
++
++void DetectDiaProfiles(
++    std::vector<user_data_importer::SourceProfile>* profiles) {
++  base::ScopedBlockingCall scoped_blocking_call(FROM_HERE,
++                                                base::BlockingType::MAY_BLOCK);
++
++  const base::CommandLine& command_line =
++      *base::CommandLine::ForCurrentProcess();
++  base::FilePath user_data_dir =
++      command_line.HasSwitch(kDiaUserDataDirSwitch)
++          ? command_line.GetSwitchValuePath(kDiaUserDataDirSwitch)
++          : base::apple::GetUserLibraryPath()
++                .Append("Application Support")
++                .Append("Dia")
++                .Append("User Data");
++  if (user_data_dir.empty()) {
++    return;
++  }
++
++  JSONFileValueDeserializer deserializer(user_data_dir.Append("Local State"));
++  std::unique_ptr<base::Value> local_state =
++      deserializer.Deserialize(nullptr, nullptr);
++  if (!local_state || !local_state->is_dict()) {
++    return;
++  }
++  const base::DictValue* info_cache =
++      local_state->GetDict().FindDictByDottedPath("profile.info_cache");
++  if (!info_cache) {
++    return;
++  }
++
++  // Local State lists the profiles in "profile.profiles_order" (the order
++  // Dia shows them in). Profiles missing from that list follow in key order.
++  std::vector<std::string> folders;
++  const base::ListValue* order =
++      local_state->GetDict().FindListByDottedPath("profile.profiles_order");
++  if (order) {
++    for (const base::Value& folder : *order) {
++      if (folder.is_string() && info_cache->Find(folder.GetString()) &&
++          !std::ranges::contains(folders, folder.GetString())) {
++        folders.push_back(folder.GetString());
++      }
++    }
++  }
++  for (const auto [folder, info] : *info_cache) {
++    if (!std::ranges::contains(folders, folder)) {
++      folders.push_back(folder);
++    }
++  }
++
++  for (const std::string& folder : folders) {
++    // A profile is a folder right inside the user data folder.
++    const base::FilePath folder_name = base::FilePath::FromUTF8Unsafe(folder);
++    if (folder.empty() || folder_name.BaseName() != folder_name ||
++        folder_name.ReferencesParent()) {
++      continue;
++    }
++    const base::FilePath profile_path = user_data_dir.Append(folder_name);
++    if (!base::DirectoryExists(profile_path)) {
++      continue;
++    }
++    const base::DictValue* info = info_cache->FindDict(folder);
++    // Temporary (ephemeral) and hidden profiles are not the user's: leave them
++    // out like Dia's own profile picker does. (This Chromium keeps "omitted"
++    // in memory only; the key is what older versions wrote.)
++    if (info &&
++        (info->FindBool("is_omitted_from_profile_list").value_or(false) ||
++         info->FindBool("is_ephemeral").value_or(false))) {
++      continue;
++    }
++    const std::string* name = info ? info->FindString("name") : nullptr;
++    user_data_importer::SourceProfile dia;
++    dia.importer_name = l10n_util::GetStringFUTF16(
++        IDS_IMPORT_FROM_DIA,
++        base::UTF8ToUTF16(name && !name->empty() ? *name : folder));
++    dia.importer_type = user_data_importer::TYPE_DIA;
++    dia.source_path = profile_path;
++    dia.services_supported =
++        user_data_importer::HISTORY | user_data_importer::FAVORITES;
++    profiles->push_back(dia);
++  }
++}
+ #endif  // BUILDFLAG(IS_MAC)
+ 
+ // |locale|: The application locale used for lookups in Firefox's
+@@ -183,6 +282,12 @@
+     DetectSafariProfiles(&profiles);
+     DetectFirefoxProfiles(locale, &profiles);
+   }
++  // LT Browser: Dia only in the import dialog (interactive), never in the
++  // first run's automatic import, so nothing of Dia is read unless the user
++  // opens the dialog.
++  if (include_interactive_profiles) {
++    DetectDiaProfiles(&profiles);
++  }
+ #else
+   DetectFirefoxProfiles(locale, &profiles);
+ #endif
+--- a/chrome/browser/importer/importer_uma.cc
++++ b/chrome/browser/importer/importer_uma.cc
+@@ -55,6 +55,10 @@
+     case user_data_importer::TYPE_SAFARI:
+       metrics_type = IMPORTER_METRICS_SAFARI;
+       break;
++    case user_data_importer::TYPE_DIA:
++      // LT Browser: no bucket of its own; metrics are not reported anyway.
++      metrics_type = IMPORTER_METRICS_UNKNOWN;
++      break;
+ #endif
+     case user_data_importer::TYPE_BOOKMARKS_FILE:
+       metrics_type = IMPORTER_METRICS_BOOKMARKS_FILE;
+--- a/chrome/common/importer/profile_import_process_param_traits_macros.h
++++ b/chrome/common/importer/profile_import_process_param_traits_macros.h
+@@ -24,6 +24,10 @@
+ IPC_ENUM_TRAITS_MIN_MAX_VALUE(user_data_importer::ImporterType,
+                               user_data_importer::TYPE_UNKNOWN,
+                               user_data_importer::TYPE_EDGE)
++#elif BUILDFLAG(IS_MAC)
++IPC_ENUM_TRAITS_MIN_MAX_VALUE(user_data_importer::ImporterType,
++                              user_data_importer::TYPE_UNKNOWN,
++                              user_data_importer::TYPE_DIA)
+ #else
+ IPC_ENUM_TRAITS_MIN_MAX_VALUE(user_data_importer::ImporterType,
+                               user_data_importer::TYPE_UNKNOWN,
+--- a/chrome/utility/BUILD.gn
++++ b/chrome/utility/BUILD.gn
+@@ -113,6 +113,8 @@
+     }
+     if (is_mac) {
+       sources += [
++        "importer/dia_importer.cc",
++        "importer/dia_importer.h",
+         "importer/safari_importer.h",
+         "importer/safari_importer.mm",
+       ]
+--- a/chrome/utility/importer/importer_creator.cc
++++ b/chrome/utility/importer/importer_creator.cc
+@@ -17,6 +17,7 @@
+ 
+ #if BUILDFLAG(IS_MAC)
+ #include "base/apple/foundation_util.h"
++#include "chrome/utility/importer/dia_importer.h"
+ #include "chrome/utility/importer/safari_importer.h"
+ #endif
+ 
+@@ -43,6 +44,8 @@
+ #if BUILDFLAG(IS_MAC)
+     case user_data_importer::TYPE_SAFARI:
+       return new SafariImporter(base::apple::GetUserLibraryPath());
++    case user_data_importer::TYPE_DIA:
++      return new DiaImporter();
+ #endif
+     default:
+       NOTREACHED();
+--- a/components/user_data_importer/common/importer_type.h
++++ b/components/user_data_importer/common/importer_type.h
+@@ -28,6 +28,10 @@
+ #if BUILDFLAG(IS_WIN)
+   TYPE_EDGE = 6,
+ #endif
++#if BUILDFLAG(IS_MAC)
++  // LT Browser: a profile of the Dia browser (Chromium-based).
++  TYPE_DIA = 7,
++#endif
+ };
+ 
+ }  // namespace user_data_importer
+--- /dev/null
++++ b/chrome/utility/importer/dia_importer.cc
+@@ -0,0 +1,427 @@
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this
++// file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++#include "chrome/utility/importer/dia_importer.h"
++
++#include <algorithm>
++#include <iterator>
++#include <memory>
++#include <optional>
++#include <string_view>
++#include <utility>
++
++#include "base/files/file_enumerator.h"
++#include "base/files/file_util.h"
++#include "base/files/scoped_temp_dir.h"
++#include "base/json/json_file_value_serializer.h"
++#include "base/logging.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_util.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/threading/platform_thread.h"
++#include "base/time/time.h"
++#include "base/version.h"
++#include "chrome/common/importer/importer_bridge.h"
++#include "chrome/grit/generated_resources.h"
++#include "components/strings/grit/components_strings.h"
++#include "components/user_data_importer/common/imported_bookmark_entry.h"
++#include "components/user_data_importer/common/importer_data_types.h"
++#include "components/user_data_importer/common/importer_url_row.h"
++#include "sql/database.h"
++#include "sql/statement.h"
++#include "url/gurl.h"
++
++namespace {
++
++// Database tags must be listed in sql/histograms.xml (checked at compile
++// time). Firefox's importer tag is reused; metrics are not reported anyway.
++inline constexpr sql::Database::Tag kDatabaseTag{"FirefoxImporter"};
++
++// The extension store's item page. The extension's ID is appended.
++constexpr char kStoreDetailURL[] = "https://chromewebstore.google.com/detail/";
++
++// Extensions that come with Chromium itself (component extensions) and the
++// store's own payment helper, which Chromium installs by itself. They are no
++// extension the user chose, so they get no store link. From
++// extensions/common/constants.h (kWebStoreAppId, kPdfExtensionId) and
++// chrome/common/extensions/extension_constants.h (kInAppPaymentsSupportAppId).
++constexpr std::string_view kSkippedExtensionIds[] = {
++    "ahfgeienlihckogmohjhadlkjgocpleb",
++    "mhjfbmdgcfjbbpaeojofohoefgiehjai",
++    "nmmhkkegccagdldgiimedpiccmgmieda",
++};
++
++// Chromium's times ("date_added" in Bookmarks, "last_visit_time" in History)
++// are microseconds since 1601-01-01 UTC.
++base::Time TimeFromChromiumMicros(int64_t micros) {
++  return base::Time::FromDeltaSinceWindowsEpoch(base::Microseconds(micros));
++}
++
++// Pages of the browser itself or of its extensions are not imported.
++bool CanImportBookmarkURL(const GURL& url) {
++  if (!url.is_valid()) {
++    return false;
++  }
++  for (const char* scheme : {"about", "chrome", "chrome-extension",
++                             "chrome-untrusted", "devtools"}) {
++    if (url.SchemeIs(scheme)) {
++      return false;
++    }
++  }
++  return true;
++}
++
++// An extension ID: 32 characters from 'a' to 'p'.
++bool IsExtensionId(std::string_view id) {
++  return id.size() == 32 &&
++         std::ranges::all_of(id, [](char c) { return c >= 'a' && c <= 'p'; });
++}
++
++// The "name" of the manifest in the highest version folder of
++// `extension_dir` ("<version>_<n>"), or empty when there is none or it is a
++// localised "__MSG_...__" name.
++std::u16string ExtensionName(const base::FilePath& extension_dir) {
++  std::optional<base::Version> best_version;
++  base::FilePath best_dir;
++  base::FileEnumerator versions(extension_dir, /*recursive=*/false,
++                                base::FileEnumerator::DIRECTORIES);
++  for (base::FilePath dir = versions.Next(); !dir.empty();
++       dir = versions.Next()) {
++    std::string folder = dir.BaseName().AsUTF8Unsafe();
++    // Chromium appends "_<n>" to the version ("1.2.3_0").
++    const size_t underscore = folder.find('_');
++    if (underscore != std::string::npos) {
++      folder.resize(underscore);
++    }
++    base::Version version(folder);
++    if (!version.IsValid()) {
++      continue;
++    }
++    if (!best_version || version.CompareTo(*best_version) > 0) {
++      best_version = std::move(version);
++      best_dir = dir;
++    }
++  }
++  if (best_dir.empty()) {
++    return std::u16string();
++  }
++
++  JSONFileValueDeserializer deserializer(best_dir.Append("manifest.json"));
++  std::unique_ptr<base::Value> manifest =
++      deserializer.Deserialize(nullptr, nullptr);
++  if (!manifest || !manifest->is_dict()) {
++    return std::u16string();
++  }
++  const std::string* name = manifest->GetDict().FindString("name");
++  if (!name) {
++    return std::u16string();
++  }
++  std::u16string title;
++  base::TrimWhitespace(base::UTF8ToUTF16(*name), base::TRIM_ALL, &title);
++  if (base::StartsWith(title, u"__MSG_")) {
++    return std::u16string();
++  }
++  return title;
++}
++
++constexpr char kHistoryFile[] = "History";
++
++// Copies Dia's History into `to`, with its rollback journal and write-ahead
++// log when they are there: a commit in progress writes pages into History
++// while the journal holds the originals, and SQLite needs the journal to
++// undo them in the copy. The copy is taken again (up to three times) when
++// History changed while it was copied. Returns false when no clean copy was
++// taken.
++bool CopyHistory(const base::FilePath& from, const base::FilePath& to) {
++  const base::FilePath history = from.Append(kHistoryFile);
++  for (int attempt = 0; attempt < 3; ++attempt) {
++    if (attempt > 0) {
++      base::PlatformThread::Sleep(base::Milliseconds(200));
++    }
++    base::File::Info before;
++    if (!base::GetFileInfo(history, &before)) {
++      return false;
++    }
++    bool copied = true;
++    for (const char* suffix : {"", "-journal", "-wal"}) {
++      const std::string name = std::string(kHistoryFile) + suffix;
++      const base::FilePath target = to.Append(name);
++      base::DeleteFile(target);
++      const base::FilePath source = from.Append(name);
++      if (*suffix && !base::PathExists(source)) {
++        continue;
++      }
++      // A journal or log that went away in the meantime is fine (the commit
++      // ended); the size and time check below catches what that changed. One
++      // that is still there but could not be copied is a failed copy: History
++      // without its journal may be torn.
++      if (!base::CopyFile(source, target) &&
++          (!*suffix || base::PathExists(source))) {
++        copied = false;
++      }
++    }
++    base::File::Info after;
++    if (copied && base::GetFileInfo(history, &after) &&
++        after.size == before.size &&
++        after.last_modified == before.last_modified) {
++      return true;
++    }
++  }
++  return false;
++}
++
++// Reads the visible rows of the `urls` table of the History copy `copy` into
++// `rows`. Opened read-only first; should SQLite refuse that (a copied journal
++// to roll back, or a log to apply), the copy is opened normally: it is this
++// importer's own file. Returns false unless every row was read.
++bool ReadHistory(const base::FilePath& copy,
++                 std::vector<user_data_importer::ImporterURLRow>* rows,
++                 const Importer& importer) {
++  for (bool read_only : {true, false}) {
++    rows->clear();
++    sql::Database db(sql::DatabaseOptions().set_read_only(read_only),
++                     kDatabaseTag);
++    if (!db.Open(copy)) {
++      continue;
++    }
++    sql::Statement s(db.GetUniqueStatement(
++        "SELECT url, title, visit_count, typed_count, last_visit_time "
++        "FROM urls WHERE hidden = 0"));
++    if (!s.is_valid()) {
++      continue;
++    }
++    while (s.Step()) {
++      if (importer.cancelled()) {
++        return false;
++      }
++      GURL url(s.ColumnStringView(0));
++      if (!url.is_valid() ||
++          !(url.SchemeIsHTTPOrHTTPS() || url.SchemeIsFile())) {
++        continue;
++      }
++      user_data_importer::ImporterURLRow row(url);
++      row.title = s.ColumnString16(1);
++      row.visit_count = std::max(0, s.ColumnInt(2));
++      row.typed_count = std::max(0, s.ColumnInt(3));
++      row.last_visit = TimeFromChromiumMicros(s.ColumnInt64(4));
++      row.hidden = false;
++      rows->push_back(std::move(row));
++    }
++    if (s.Succeeded()) {
++      return true;
++    }
++  }
++  rows->clear();
++  return false;
++}
++
++}  // namespace
++
++DiaImporter::DiaImporter() = default;
++
++DiaImporter::~DiaImporter() = default;
++
++void DiaImporter::StartImport(
++    const user_data_importer::SourceProfile& source_profile,
++    uint16_t items,
++    ImporterBridge* bridge) {
++  bridge_ = bridge;
++  source_path_ = source_profile.source_path;
++
++  bridge_->NotifyStarted();
++
++  // History first, as the other importers do: favicons and bookmarks refer to
++  // pages in history.
++  if ((items & user_data_importer::HISTORY) && !cancelled()) {
++    bridge_->NotifyItemStarted(user_data_importer::HISTORY);
++    ImportHistory();
++    bridge_->NotifyItemEnded(user_data_importer::HISTORY);
++  }
++
++  if ((items & user_data_importer::FAVORITES) && !cancelled()) {
++    bridge_->NotifyItemStarted(user_data_importer::FAVORITES);
++    // Bookmarks that do not go straight onto an empty bookmarks bar go into a
++    // folder named like the source ("Dia — Work"), so imports of several Dia
++    // profiles stay apart.
++    ImportBookmarks(source_profile.importer_name);
++    bridge_->NotifyItemEnded(user_data_importer::FAVORITES);
++  }
++
++  bridge_->NotifyEnded();
++}
++
++void DiaImporter::ImportHistory() {
++  if (!base::PathExists(source_path_.Append(kHistoryFile))) {
++    return;
++  }
++
++  // Dia keeps History open (and locked) while it runs. Read a copy, so the
++  // import works then too and Dia's file is never opened here. A copy that
++  // could not be taken cleanly or read to the end is taken once more; after
++  // that no history is imported rather than part of it.
++  std::vector<user_data_importer::ImporterURLRow> rows;
++  bool read = false;
++  for (int attempt = 0; attempt < 2 && !read && !cancelled(); ++attempt) {
++    base::ScopedTempDir copy_dir;
++    if (!copy_dir.CreateUniqueTempDir()) {
++      break;
++    }
++    // `copy_dir` deletes the copy when it goes out of scope.
++    read = CopyHistory(source_path_, copy_dir.GetPath()) &&
++           ReadHistory(copy_dir.GetPath().Append(kHistoryFile), &rows, *this);
++  }
++  if (!read) {
++    if (!cancelled()) {
++      LOG(WARNING) << "Dia import: History could not be read; no history "
++                      "imported.";
++    }
++    return;
++  }
++
++  if (!rows.empty() && !cancelled()) {
++    // history::VisitSource has no value for Dia, and adding one would change
++    // the history database code. Firefox's import source is used instead.
++    bridge_->SetHistoryItems(rows,
++                             user_data_importer::VISIT_SOURCE_FIREFOX_IMPORTED);
++  }
++}
++
++void DiaImporter::AddBookmarkNode(
++    const base::DictValue& node,
++    const std::vector<std::u16string>& path,
++    bool in_toolbar,
++    std::vector<user_data_importer::ImportedBookmarkEntry>* bookmarks) {
++  const base::ListValue* children = node.FindList("children");
++  if (!children) {
++    return;
++  }
++  for (const base::Value& child_value : *children) {
++    if (cancelled()) {
++      return;
++    }
++    const base::DictValue* child = child_value.GetIfDict();
++    if (!child) {
++      continue;
++    }
++    const std::string* type = child->FindString("type");
++    const std::string* name = child->FindString("name");
++    const std::u16string title =
++        name ? base::UTF8ToUTF16(*name) : std::u16string();
++
++    user_data_importer::ImportedBookmarkEntry entry;
++    entry.in_toolbar = in_toolbar;
++    entry.path = path;
++    entry.title = title;
++    int64_t date_added = 0;
++    const std::string* date_added_string = child->FindString("date_added");
++    entry.creation_time =
++        date_added_string &&
++                base::StringToInt64(*date_added_string, &date_added) &&
++                date_added > 0
++            ? TimeFromChromiumMicros(date_added)
++            : base::Time::Now();
++
++    if (type && *type == "url") {
++      const std::string* url = child->FindString("url");
++      entry.url = GURL(url ? *url : std::string());
++      if (!CanImportBookmarkURL(entry.url)) {
++        continue;
++      }
++      entry.is_folder = false;
++      bookmarks->push_back(std::move(entry));
++    } else if (type && *type == "folder") {
++      const base::ListValue* grandchildren = child->FindList("children");
++      if (!grandchildren || grandchildren->empty()) {
++        // Folders are created for the bookmarks inside them; an empty one is
++        // added on its own.
++        entry.is_folder = true;
++        bookmarks->push_back(std::move(entry));
++        continue;
++      }
++      std::vector<std::u16string> child_path = path;
++      child_path.push_back(title);
++      AddBookmarkNode(*child, child_path, in_toolbar, bookmarks);
++    }
++  }
++}
++
++void DiaImporter::AddExtensionLinks(
++    std::vector<user_data_importer::ImportedBookmarkEntry>* bookmarks) {
++  const base::FilePath extensions_dir = source_path_.Append("Extensions");
++  if (!base::DirectoryExists(extensions_dir)) {
++    return;
++  }
++
++  std::vector<user_data_importer::ImportedBookmarkEntry> links;
++  const std::u16string folder =
++      bridge_->GetLocalizedString(IDS_BOOKMARK_GROUP_EXTENSIONS_FROM_DIA);
++  base::FileEnumerator extensions(extensions_dir, /*recursive=*/false,
++                                  base::FileEnumerator::DIRECTORIES);
++  for (base::FilePath dir = extensions.Next(); !dir.empty() && !cancelled();
++       dir = extensions.Next()) {
++    const std::string id = dir.BaseName().AsUTF8Unsafe();
++    if (!IsExtensionId(id) || std::ranges::contains(kSkippedExtensionIds, id)) {
++      continue;
++    }
++    std::u16string title = ExtensionName(dir);
++    if (title.empty()) {
++      title = base::UTF8ToUTF16(id);
++    }
++
++    user_data_importer::ImportedBookmarkEntry entry;
++    entry.in_toolbar = false;
++    entry.is_folder = false;
++    entry.url = GURL(kStoreDetailURL + id);
++    entry.path = {folder};
++    entry.title = std::move(title);
++    entry.creation_time = base::Time::Now();
++    links.push_back(std::move(entry));
++  }
++
++  // The folder lists the extensions by name.
++  std::ranges::sort(links, {},
++                    &user_data_importer::ImportedBookmarkEntry::title);
++  std::ranges::move(links, std::back_inserter(*bookmarks));
++}
++
++void DiaImporter::ImportBookmarks(const std::u16string& top_level_folder_name) {
++  std::vector<user_data_importer::ImportedBookmarkEntry> bookmarks;
++
++  JSONFileValueDeserializer deserializer(source_path_.Append("Bookmarks"));
++  std::unique_ptr<base::Value> file =
++      deserializer.Deserialize(nullptr, nullptr);
++  const base::DictValue* roots =
++      file && file->is_dict() ? file->GetDict().FindDict("roots") : nullptr;
++  if (roots) {
++    // The bookmarks bar: its entries go onto LT's bar when that is empty,
++    // else into a "Bookmarks bar" folder (the path's first element, which
++    // ProfileWriter leaves out on the bar).
++    if (const base::DictValue* bar = roots->FindDict("bookmark_bar")) {
++      AddBookmarkNode(
++          *bar, {bridge_->GetLocalizedString(IDS_BOOKMARK_BAR_FOLDER_NAME)},
++          /*in_toolbar=*/true, &bookmarks);
++    }
++    // "Other bookmarks": straight into the import folder.
++    if (const base::DictValue* other = roots->FindDict("other")) {
++      AddBookmarkNode(*other, {}, /*in_toolbar=*/false, &bookmarks);
++    }
++    // "Mobile bookmarks": in a folder of that name, when it has one.
++    if (const base::DictValue* synced = roots->FindDict("synced")) {
++      const std::string* name = synced->FindString("name");
++      std::vector<std::u16string> path;
++      if (name && !name->empty()) {
++        path.push_back(base::UTF8ToUTF16(*name));
++      }
++      AddBookmarkNode(*synced, path, /*in_toolbar=*/false, &bookmarks);
++    }
++  }
++
++  AddExtensionLinks(&bookmarks);
++
++  // One call for everything: ProfileWriter decides from the bar's state at
++  // that moment where the entries go.
++  if (!bookmarks.empty() && !cancelled()) {
++    bridge_->AddBookmarks(bookmarks, top_level_folder_name);
++  }
++}
+--- /dev/null
++++ b/chrome/utility/importer/dia_importer.h
+@@ -0,0 +1,64 @@
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this
++// file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++#ifndef CHROME_UTILITY_IMPORTER_DIA_IMPORTER_H_
++#define CHROME_UTILITY_IMPORTER_DIA_IMPORTER_H_
++
++#include <stdint.h>
++
++#include <string>
++#include <vector>
++
++#include "base/files/file_path.h"
++#include "base/values.h"
++#include "chrome/utility/importer/importer.h"
++
++namespace user_data_importer {
++struct ImportedBookmarkEntry;
++}  // namespace user_data_importer
++
++// LT Browser: imports one profile of the Dia browser (Chromium-based, macOS).
++// The source profile's `source_path` is the profile folder (for example
++// ".../Dia/User Data/Default"). Brings over:
++//  - history: the visible rows of the `urls` table of "History", read from a
++//    temporary copy (Dia keeps the file open while it runs, and the copy keeps
++//    Dia's file untouched);
++//  - bookmarks: "Bookmarks" (JSON), with their folders;
++//  - one Chrome Web Store link per extension in "Extensions/", in a bookmarks
++//    folder "Extensions from Dia", so they can be reinstalled.
++// A missing file is skipped, not an error.
++class DiaImporter : public Importer {
++ public:
++  DiaImporter();
++
++  DiaImporter(const DiaImporter&) = delete;
++  DiaImporter& operator=(const DiaImporter&) = delete;
++
++  // Importer:
++  void StartImport(const user_data_importer::SourceProfile& source_profile,
++                   uint16_t items,
++                   ImporterBridge* bridge) override;
++
++ private:
++  ~DiaImporter() override;
++
++  void ImportHistory();
++  void ImportBookmarks(const std::u16string& top_level_folder_name);
++
++  // Appends the bookmarks under `node` (a node of the "Bookmarks" JSON) to
++  // `bookmarks`, `path` being the folders above it.
++  void AddBookmarkNode(
++      const base::DictValue& node,
++      const std::vector<std::u16string>& path,
++      bool in_toolbar,
++      std::vector<user_data_importer::ImportedBookmarkEntry>* bookmarks);
++
++  // Appends one store link per extension in "Extensions/" to `bookmarks`.
++  void AddExtensionLinks(
++      std::vector<user_data_importer::ImportedBookmarkEntry>* bookmarks);
++
++  base::FilePath source_path_;
++};
++
++#endif  // CHROME_UTILITY_IMPORTER_DIA_IMPORTER_H_
