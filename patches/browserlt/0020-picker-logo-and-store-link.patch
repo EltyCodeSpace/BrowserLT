@@ -1,0 +1,103 @@
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+#
+# LT's logo on the profile picker, and the Chrome Web Store link back on
+# chrome://extensions.
+#  - Profile picker ("Welcome to LT profiles", chrome://profile-picker): the
+#    logo above the title is picker_logo.svg, which profile_picker_ui.cc serves
+#    from IDR_PRODUCT_LOGO_SVG (chrome/app/theme/chromium/product_logo.svg,
+#    Chromium's logo). LT's logo exists only as PNGs (branding/icon, made by
+#    scripts/make-icon.py and copied over Chromium's by build-macos.sh, the
+#    assets 0001-branding goes with). profile_picker_ui.cc now also serves
+#    picker_logo.png from IDR_PRODUCT_LOGO_128_SHORTCUTS
+#    (chromium/product_logo_128.png, which build-macos.sh replaces with
+#    branding/icon/logo_128.png; shown at most 58 px high, so 128 px is sharp
+#    on Retina), and profile_picker_main_view.html.ts uses it unless the page
+#    is the glic variant (?glic), which keeps its own SVG logo. The other
+#    WebUI pages that show IDR_PRODUCT_LOGO_SVG (intro, search engine choice,
+#    default browser, feature showcase, omnibox everywhere) are unchanged.
+#  - chrome://extensions sidebar: ungoogled-chromium's remove-uneeded-ui.patch
+#    took out the "Discover more extensions and themes on the Chrome Web Store"
+#    line. Store installs work again since 0018, so the line (separator,
+#    #moreExtensions with the store icon, computeDiscoverMoreText_ and the
+#    $.moreExtensions entry) is restored as upstream had it. Its address is
+#    the page string getMoreExtensionsUrl (extensions_ui.cc, unchanged):
+#    GetWebstoreExtensionsCategoryURL(), https://chromewebstore.google.com/
+#    category/extensions with utm_source and hl, real host through 0018. The
+#    developer-mode promo that patch also removed, and the store link in the
+#    empty-list message (item_list.html.ts), stay out.
+# Tested: built with JOBS=12 scripts/build-macos.sh; tests/branding/
+# picker_and_store_link_macos.py (chromedriver, temporary profile) reads the
+# picker's <img id="pickerLogo">: src picker_logo.png, loaded, 128 px wide,
+# its pixels (drawn on a canvas in the page) those of
+# branding/icon/logo_128.png; and the sidebar's
+# #discover-more-text link: https://chromewebstore.google.com/category/
+# extensions, target _blank.
+--- a/chrome/browser/ui/webui/signin/profile_picker_ui.cc
++++ b/chrome/browser/ui/webui/signin/profile_picker_ui.cc
+@@ -278,6 +278,10 @@
+                              ? glic::GetResourceID(IDR_GLIC_PROFILE_LOGO)
+                              : IDR_PRODUCT_LOGO_SVG;
+   html_source->AddResourcePath("picker_logo.svg", logo_resource_id);
++  // LT: the picker shows LT's logo, a PNG the build copies from
++  // branding/icon/logo_128.png (the SVG above is still Chromium's).
++  html_source->AddResourcePath("picker_logo.png",
++                               IDR_PRODUCT_LOGO_128_SHORTCUTS);
+ }
+ 
+ bool IsInSearchEngineChoiceScreenRegion(Profile& profile) {
+--- a/chrome/browser/resources/signin/profile_picker/profile_picker_main_view.html.ts
++++ b/chrome/browser/resources/signin/profile_picker/profile_picker_main_view.html.ts
+@@ -16,7 +16,8 @@
+ <div class="flex-container">
+   <div class="title-container">
+     <img id="pickerLogo" @click="${this.onProductLogoClick_}"
+-        src="picker_logo.svg" role="presentation">
++        src="${isGlicVersion() ? 'picker_logo.svg' : 'picker_logo.png'}"
++        role="presentation">
+     <h1 class="title" .innerHTML="${this.getTitle_()}"></h1>
+     <div class="subtitle" .innerHTML="${this.getSubtitle_()}"></div>
+   </div>
+--- a/chrome/browser/resources/extensions/sidebar.html.ts
++++ b/chrome/browser/resources/extensions/sidebar.html.ts
+@@ -45,6 +45,16 @@
+     <cr-ripple></cr-ripple>
+   </a>
+ </cr-menu-selector>
++<div class="separator"></div>
++<div class="cr-nav-menu-item" id="moreExtensions">
++  <cr-icon id="web-store-icon" icon="extensions-icons:web_store-custom">
++  </cr-icon>
++  <span id="discover-more-text" class="cr-secondary-text"
++      @click="${this.onMoreExtensionsClick_}"
++      .innerHTML="${this.computeDiscoverMoreText_()}">
++  </span>
++  <cr-ripple></cr-ripple>
++</div>
+ <!--_html_template_end_-->`;
+   // clang-format on
+ }
+--- a/chrome/browser/resources/extensions/sidebar.ts
++++ b/chrome/browser/resources/extensions/sidebar.ts
+@@ -23,6 +23,7 @@
+     sectionsExtensions: HTMLElement,
+     sectionsShortcuts: HTMLElement,
+     sectionsSitePermissions: HTMLElement,
++    moreExtensions: HTMLElement,
+   };
+ }
+ 
+@@ -116,6 +117,14 @@
+     }
+   }
+ 
++  protected computeDiscoverMoreText_(): TrustedHTML {
++    return this.i18nAdvanced('sidebarDiscoverMore', {
++      tags: ['a'],
++      attrs: ['target'],
++      substitutions: [loadTimeData.getString('getMoreExtensionsUrl')],
++    });
++  }
++
+ }
+ 
+ declare global {
