@@ -98,6 +98,7 @@ run (the app is already running, the browser or chromedriver did not start, a
 page did not answer).
 """
 
+import base64
 import html
 import http.server
 import json
@@ -105,6 +106,8 @@ import os
 import pathlib
 import plistlib
 import shutil
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -115,6 +118,9 @@ import urllib.request
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests" / "spaces"))
+sys.path.insert(0, str(ROOT / "tests"))
+from lt_test_env import (extra_browser_args, headless,  # noqa: E402
+                         start_page_args)
 from spaces_macos import (Checks, Failed, Session, call, free_port,  # noqa: E402
                           wait_for_exit)
 
@@ -246,6 +252,66 @@ class Handler(http.server.BaseHTTPRequestHandler):
         pass
 
 
+class BrowserCdp:
+    """A DevTools connection to the browser itself, not to a tab (chromedriver's
+    only reaches tabs, and Target.createBrowserContext is refused there). Browser
+    contexts made here live as long as it stays open. Headless only: there
+    --incognito cannot give a private window next to a normal one, and a second
+    start of the executable does not hand over to the running browser. A bare
+    WebSocket client, as no library for it is installed."""
+
+    def __init__(self, port):
+        info = json.load(urllib.request.urlopen(f"http://127.0.0.1:{port}/json/version", timeout=5))
+        path = urllib.parse.urlsplit(info["webSocketDebuggerUrl"]).path
+        self.sock = socket.create_connection(("127.0.0.1", port), timeout=30)
+        self.sock.sendall((f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+                           "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                           f"Sec-WebSocket-Key: {base64.b64encode(os.urandom(16)).decode()}\r\n"
+                           "Sec-WebSocket-Version: 13\r\n\r\n").encode())
+        head = b""
+        while not head.endswith(b"\r\n\r\n"):
+            head += self.sock.recv(1)
+        if b" 101 " not in head.split(b"\r\n")[0]:
+            raise RuntimeError(f"no WebSocket on the browser's DevTools port: {head!r}")
+        self.last_id = 0
+
+    def read(self, n):
+        data = b""
+        while len(data) < n:
+            part = self.sock.recv(n - len(data))
+            if not part:
+                raise RuntimeError("the browser's DevTools connection closed")
+            data += part
+        return data
+
+    def call(self, method, params=None):
+        self.last_id += 1
+        body = json.dumps({"id": self.last_id, "method": method, "params": params or {}}).encode()
+        mask = os.urandom(4)
+        size = len(body)
+        length = bytes([0x80 | size]) if size < 126 else bytes([0x80 | 126]) + struct.pack(">H", size)
+        self.sock.sendall(b"\x81" + length + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(body)))
+        message = b""
+        while True:                      # the answer, after any events
+            first, second = self.read(2)
+            size = second & 0x7f
+            if size == 126:
+                size = struct.unpack(">H", self.read(2))[0]
+            elif size == 127:
+                size = struct.unpack(">Q", self.read(8))[0]
+            message += self.read(size)
+            if not first & 0x80:         # more fragments follow
+                continue
+            answer, message = json.loads(message), b""
+            if answer.get("id") == self.last_id:
+                if "error" in answer:
+                    raise RuntimeError(f"{method}: {answer['error']}")
+                return answer["result"]
+
+    def close(self):
+        self.sock.close()
+
+
 class Browser:
     """One browser started from its executable, with chromedriver attached."""
 
@@ -253,13 +319,13 @@ class Browser:
         self.binary = binary
         self.profile = profile
         self.port = port
-        dport = free_port()
+        dport = self.dport = free_port()
         subprocess.Popen([str(binary), f"--user-data-dir={profile}", "--use-mock-keychain",
                           "--no-first-run", f"--remote-debugging-port={dport}",
                           f"--host-resolver-rules=MAP * 127.0.0.1:{port}",
                           "--disable-backgrounding-occluded-windows",
                           "--disable-renderer-backgrounding",
-                          *extra, "about:blank", "-AppleLanguages", "(nl)"],
+                          *extra, *extra_browser_args(), *start_page_args(), "-AppleLanguages", "(nl)"],
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         for _ in range(120):
             try:
@@ -280,6 +346,9 @@ class Browser:
             tabs = self.targets()
             blank = [t["targetId"] for t in tabs if t["url"] == "about:blank"]
             stray = [t["targetId"] for t in tabs if "(nl)" in t["url"]]
+            if stray and not blank and headless():
+                self.cdp("Target.createTarget", {"url": "about:blank"})
+                continue
             if blank and stray:
                 break
             time.sleep(0.25)
@@ -798,9 +867,21 @@ def run_more(c, b, settings, prefs_tab):
 
 
 def run_incognito(c, b, base, binary):
-    inc = b.main
+    if headless():
+        # Headless has no window of its own for --incognito: it would make every
+        # window private. So the browser is a normal one here and the private
+        # window comes from a new off-the-record context.
+        private = BrowserCdp(b.dport)
+
+        def new_private_window(url):
+            return b.open_tab(url, context=private.call("Target.createBrowserContext")["browserContextId"],
+                              new_window=True)
+        normal = b.main
+        inc = new_private_window("about:blank")
+    else:
+        inc = b.main
+        normal = b.open_tab("about:blank", new_window=True)
     inc_ctx = b.context(inc)
-    normal = b.open_tab("about:blank", new_window=True)
     normal_ctx = b.context(normal)
     c.need("incognito and normal windows are separate contexts",
            inc_ctx is not None and normal_ctx is not None and inc_ctx != normal_ctx,
@@ -836,10 +917,13 @@ def run_incognito(c, b, base, binary):
     known = {t["targetId"] for t in b.targets()}
     n = mark()
     url = u(APPLE, "/new-incognito")
-    subprocess.run([str(binary), f"--user-data-dir={b.profile}", "--use-mock-keychain",
-                    "--no-first-run", f"--host-resolver-rules=MAP * 127.0.0.1:{PORT[0]}",
-                    "--incognito", url],
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+    if headless():
+        new_private_window(url)
+    else:
+        subprocess.run([str(binary), f"--user-data-dir={b.profile}", "--use-mock-keychain",
+                        "--no-first-run", f"--host-resolver-rules=MAP * 127.0.0.1:{PORT[0]}",
+                        "--incognito", url],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
     fresh = None
     for _ in range(40):
         fresh = [t for t in b.targets() if t["targetId"] not in known]
@@ -925,7 +1009,7 @@ def main(argv):
                 sites.get(APPLE_WS) == APPLE_WS_U, sites)
 
         print("-- run 2 (--incognito, plus a normal window)")
-        b = Browser(base, binary, profiles[1], port, ("--incognito",))
+        b = Browser(base, binary, profiles[1], port, () if headless() else ("--incognito",))
         try:
             run_incognito(c, b, base, binary)
         except Failed:

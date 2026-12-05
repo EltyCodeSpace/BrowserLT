@@ -75,6 +75,8 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests" / "command_bar"))
 sys.path.insert(0, str(ROOT / "tests" / "spaces"))
 sys.path.insert(0, str(ROOT / "tests" / "phone_home"))
+sys.path.insert(0, str(ROOT / "tests"))
+from lt_test_env import extra_browser_args  # noqa: E402
 from no_network_macos import (INTERNALS, NotRun, SocketSampler,  # noqa: E402
                               devtools_port, is_devtools, netlog_events, page,
                               summary)
@@ -96,7 +98,8 @@ def start(base, binary, profile, extra, prefs=None):
     --disable-background-networking default left out."""
     options = {
         "binary": str(binary),
-        "args": [f"--user-data-dir={profile}", "--use-mock-keychain", "--no-first-run", *extra],
+        "args": [f"--user-data-dir={profile}", "--use-mock-keychain", "--no-first-run", *extra,
+                 *extra_browser_args()],
         "excludeSwitches": ["disable-background-networking"]}
     if prefs:
         options["prefs"] = prefs

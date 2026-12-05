@@ -87,6 +87,9 @@ import urllib.request
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests" / "spaces"))
+sys.path.insert(0, str(ROOT / "tests"))
+from lt_test_env import (extra_browser_args, headless,  # noqa: E402
+                         start_page_args)
 from spaces_macos import (Checks, Failed, Session, call, free_port,  # noqa: E402
                           wait_for_exit)
 from sleeping_macos import set_up  # noqa: E402
@@ -325,7 +328,8 @@ class Browser:
                           "--no-first-run", f"--remote-debugging-port={dport}",
                           "--disable-backgrounding-occluded-windows",
                           "--disable-renderer-backgrounding", NO_NETWORK, *extra_args,
-                          "about:blank", "-AppleLanguages", f"({lang})"],
+                          *extra_browser_args(),
+                          *start_page_args(), "-AppleLanguages", f"({lang})"],
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.profile = profile
         for _ in range(120):
@@ -344,6 +348,9 @@ class Browser:
             tabs = self.targets()
             blank = [t["targetId"] for t in tabs if t["url"] == "about:blank"]
             stray = [t["targetId"] for t in tabs if f"({lang})" in t["url"]]
+            if stray and not blank and headless():
+                self.cdp("Target.createTarget", {"url": "about:blank"})
+                continue
             if blank and stray:
                 break
             time.sleep(0.25)

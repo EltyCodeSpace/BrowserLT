@@ -68,6 +68,9 @@ import urllib.error
 import urllib.request
 import zipfile
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+from lt_test_env import extra_browser_args  # noqa: E402
+
 MEASURE_SECONDS = 60
 VERSION = "1.0"
 CHECK_LINE = "Starting update check"
@@ -239,7 +242,7 @@ def main(argv):
                 "excludeSwitches": ["disable-background-networking", "disable-default-apps"],
                 "args": [f"--user-data-dir={profile}", "--use-mock-keychain", "--no-first-run",
                          "--enable-logging", f"--log-file={log}",
-                         "--vmodule=extension_updater=2"]}}}}
+                         "--vmodule=extension_updater=2", *extra_browser_args()]}}}}
             sid = call("POST", f"{base}/session", caps)["sessionId"]
             lines = browser_command_lines(profile)
             if not lines or any(s in l for l in lines for s in (

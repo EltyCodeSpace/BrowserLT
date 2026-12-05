@@ -51,6 +51,9 @@ import threading
 import time
 import urllib.request
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+from lt_test_env import extra_browser_args  # noqa: E402
+
 GIF = bytes.fromhex(
     "47494638396101000100800000000000ffffff21f90401000000002c00000000010001000002024401003b")
 # {tag} gives every step its own image URLs, so no step is served from cache
@@ -187,6 +190,7 @@ def main(argv):
                 f"--user-data-dir={profile}", "--use-mock-keychain", "--no-first-run",
                 "--host-resolver-rules=MAP example.org 127.0.0.1, MAP example.com 127.0.0.1, "
                 "MAP start.test 127.0.0.1",
+                *extra_browser_args(),
             ]}}}})
         sid = session["sessionId"]
         results = []

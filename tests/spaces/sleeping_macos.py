@@ -122,6 +122,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+from lt_test_env import extra_browser_args  # noqa: E402
+
 INTERNALS = "chrome://lt-spaces-internals/"
 DEFAULT_WAIT = 960
 AWAKE_PREF = "browserlt.spaces.keep_pinned_tabs_awake"
@@ -175,7 +178,7 @@ class Session:
             "binary": str(binary),
             "detach": True,
             "args": [f"--user-data-dir={profile}", "--use-mock-keychain",
-                     "--no-first-run", *extra_args]}
+                     "--no-first-run", *extra_args, *extra_browser_args()]}
         if prefs:
             options["prefs"] = prefs       # written to the profile before start
         caps = {"capabilities": {"alwaysMatch": {"goog:chromeOptions": options}}}

@@ -145,6 +145,8 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests" / "spaces"))
 sys.path.insert(0, str(ROOT / "tests" / "phone_home"))
 sys.path.insert(0, str(ROOT / "tests" / "extensions"))
+sys.path.insert(0, str(ROOT / "tests"))
+from lt_test_env import extra_browser_args  # noqa: E402
 from netlog_requests import NetLogError, outbound_requests  # noqa: E402
 from spaces_macos import (Checks, Failed, browser_pid, call,  # noqa: E402
                           free_port, wait_for_exit)
@@ -288,7 +290,8 @@ def idle_run(binary, profile, work, label, seconds, extra=(), urls=()):
     duration = START_UP + seconds
     cmd = [str(binary), f"--user-data-dir={profile}", "--use-mock-keychain", "--no-first-run",
            "--host-resolver-rules=MAP * ~NOTFOUND",
-           f"--log-net-log={netlog}", f"--net-log-duration={duration}", *extra, *urls]
+           f"--log-net-log={netlog}", f"--net-log-duration={duration}", *extra,
+           *extra_browser_args(), *urls]
     proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         time.sleep(3)
@@ -528,7 +531,8 @@ def store_run(binary, driver, work, checks):
             f"--user-data-dir={profile}", "--use-mock-keychain", "--no-first-run",
             f"--host-resolver-rules=MAP * 127.0.0.1:{server.port}",
             f"--ignore-certificate-errors-spki-list={spki}",
-            f"--load-extension={probe},{request_probe},{dnr_probe}"]}
+            f"--load-extension={probe},{request_probe},{dnr_probe}",
+            *extra_browser_args()]}
         caps = {"capabilities": {"alwaysMatch": {"goog:chromeOptions": options}}}
         sid = call("POST", f"{base}/session", caps)["sessionId"]
         pid = browser_pid(profile)

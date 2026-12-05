@@ -63,6 +63,8 @@ from urllib.parse import urlsplit
 here = pathlib.Path(__file__).resolve()
 sys.path.insert(0, str(here.parents[1] / "spaces"))
 sys.path.insert(0, str(here.parents[1] / "phone_home"))
+sys.path.insert(0, str(here.parents[1]))
+from lt_test_env import extra_browser_args  # noqa: E402
 from spaces_macos import Session, browser_pid, call, free_port, wait_for_exit  # noqa: E402
 from netlog_requests import (INTERNAL_SCHEMES, NETWORK_EVENT_TYPES,  # noqa: E402
                              NetLogError, _describe, _parse)
@@ -101,7 +103,8 @@ def start(base, binary, profile, extra):
     --disable-background-networking default left out."""
     options = {
         "binary": str(binary),
-        "args": [f"--user-data-dir={profile}", "--use-mock-keychain", "--no-first-run", *extra],
+        "args": [f"--user-data-dir={profile}", "--use-mock-keychain", "--no-first-run", *extra,
+                 *extra_browser_args()],
         "excludeSwitches": ["disable-background-networking"]}
     caps = {"capabilities": {"alwaysMatch": {"goog:chromeOptions": options}}}
     s = Session.__new__(Session)

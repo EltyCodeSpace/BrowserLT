@@ -147,6 +147,9 @@ import time
 import urllib.error
 import urllib.request
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+from lt_test_env import extra_browser_args  # noqa: E402
+
 INTERNALS = "chrome://lt-spaces-internals/"
 
 
@@ -203,7 +206,7 @@ class Session:
         options = {
             "binary": str(binary),
             "args": [f"--user-data-dir={profile}", "--use-mock-keychain",
-                     "--no-first-run", *extra_args]}
+                     "--no-first-run", *extra_args, *extra_browser_args()]}
         if prefs:
             options["prefs"] = prefs       # written to the profile before start
         caps = {"capabilities": {"alwaysMatch": {"goog:chromeOptions": options}}}
@@ -350,7 +353,8 @@ def open_from_outside(app, profile, url):
     if not registered:
         raise RuntimeError(f"this run's browser (pid {pid}) is not the app macOS knows at {app}")
     subprocess.run(["open", "-g", "-a", str(app), url, "--args",
-                    f"--user-data-dir={profile}", "--use-mock-keychain"],
+                    f"--user-data-dir={profile}", "--use-mock-keychain",
+                    *extra_browser_args()],
                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
 
 
@@ -1117,7 +1121,7 @@ def start_and_attach(base, binary, profile):
     port = free_port()
     subprocess.Popen([str(binary), f"--user-data-dir={profile}", "--use-mock-keychain",
                       "--no-first-run",
-                      f"--remote-debugging-port={port}"],
+                      f"--remote-debugging-port={port}", *extra_browser_args()],
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     for _ in range(60):
         try:

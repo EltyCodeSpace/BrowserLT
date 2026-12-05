@@ -65,6 +65,8 @@ import time
 import urllib.request
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+from lt_test_env import extra_browser_args  # noqa: E402
 import spaces_macos as T  # noqa: E402
 import sleeping_macos as S  # noqa: E402
 
@@ -254,7 +256,7 @@ def run_live(c, s, site):
 def start(binary, profile, base, extra=()):
     port = T.free_port()
     subprocess.Popen([str(binary), f"--user-data-dir={profile}", "--use-mock-keychain", "--no-first-run",
-                      f"--remote-debugging-port={port}", *extra],
+                      f"--remote-debugging-port={port}", *extra, *extra_browser_args()],
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     for _ in range(60):
         try:
@@ -361,7 +363,7 @@ def start_watched(binary, profile, extra=()):
     port = T.free_port()
     proc = subprocess.Popen([str(binary), f"--user-data-dir={profile}", "--use-mock-keychain",
                              "--no-first-run", f"--remote-debugging-port={port}", *extra,
-                             *NO_REOPEN_ALERT],
+                             *NO_REOPEN_ALERT, *extra_browser_args()],
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     time.sleep(10)
     alive = proc.poll() is None

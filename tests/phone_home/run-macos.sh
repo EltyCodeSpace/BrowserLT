@@ -80,13 +80,18 @@ main_processes() {
   echo "$n"
 }
 
+# Headless unless LT_TEST_WINDOW=1, so a run does not interrupt anyone (see
+# tests/lt_test_env.py).
+headless=()
+if [[ "${LT_TEST_WINDOW:-}" != "1" ]]; then headless=(--headless=new); fi
+
 # --use-mock-keychain: a fresh profile otherwise blocks on a keychain prompt.
 # --net-log-duration: the browser only writes its log to disk lazily and does
 # not flush it when killed; this makes it close and flush the log itself after
 # the test period, so the log is complete.
 "$exe" --use-mock-keychain --user-data-dir="$profile" --no-first-run \
   --log-net-log="$work/netlog.json" --net-log-duration="$seconds" \
-  "$@" >/dev/null 2>&1 &
+  ${headless[@]+"${headless[@]}"} "$@" >/dev/null 2>&1 &
 browser_pid=$!
 
 sleep 3
@@ -113,7 +118,7 @@ while (( SECONDS < end )); do
     fi
     # No net-log switches: the running browser owns the log.
     "$exe" --use-mock-keychain --user-data-dir="$profile" --no-first-run \
-      "$settings_url" >"$work/second-launch.txt" 2>&1 &
+      ${headless[@]+"${headless[@]}"} "$settings_url" >"$work/second-launch.txt" 2>&1 &
     second_pid=$!
     second_start=$SECONDS
   fi
