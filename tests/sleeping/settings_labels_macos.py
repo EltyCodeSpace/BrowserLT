@@ -9,7 +9,7 @@ each with a one-line text, and one line under the options names the tabs that
 never become inactive. Per language (en, then nl: the browser is started with
 -AppleLanguages "(en)" / "(nl)" for that process only, never a `defaults`
 write; that also opens a tab for the address "(nl)", which the test closes) a
-fresh profile is opened at chrome://settings/performance and:
+fresh profile is opened at chrome://settings/ltBrowser and:
   - the labels of #conservativeButton, #mediumButton and #aggressiveButton
     are the three labels of that language, and the text under each (its
     .cr-secondary-text) is the text of that language. Dutch is read from the
@@ -44,7 +44,7 @@ sys.path.insert(0, str(ROOT / "tests" / "spaces"))
 from spaces_macos import (Checks, Failed, Session, call, free_port,  # noqa: E402
                           wait_for_exit)
 
-SETTINGS = "chrome://settings/performance"
+SETTINGS = "chrome://settings/ltBrowser"
 
 COPY = {
     "en": {

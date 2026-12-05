@@ -1,0 +1,1249 @@
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+#
+# An "LT Browser" section at the top of Settings (plan
+# 2026-12-04-lt-settings-section, Tasks 1 and 2). LT's own features were hard
+# to find: sleeping tabs sat in Performance as "Memory Saver", the Spaces pref
+# browserlt.spaces.keep_pinned_tabs_awake had no switch, and ad blocking,
+# extensions and LT's shortcuts were not mentioned anywhere. The owner chose
+# one section, first in the menu ("LT section on top", 2026-12-04) and
+# approved the design ("Approve design", 2026-12-04). Two goals changed while
+# planning ("Info line, no switch" and "Line only, no link", 2026-12-04): the
+# extensions group has a line instead of a browserlt.extensions.auto_update
+# switch (update checks never reach the network, issue #18, so a switch would
+# change nothing), and the ad-block line has no link (this build hides Site
+# settings > Ads, patch 0007). No default changes; the new switch is the
+# existing pref, default off.
+# The section, chrome://settings/ltBrowser, holds five groups:
+#  - Tabs: settings-memory-page (the Memory Saver switch, its three levels and
+#    the exempt line of 0017), moved out of Performance and titled "Tabs". The
+#    tab discard exceptions, Speed and Battery stay in Performance.
+#  - Spaces: a switch for browserlt.spaces.keep_pinned_tabs_awake (patch 0010
+#    observes the pref, so it takes effect at once).
+#  - Privacy: a line with the real state of ad blocking, no link and no
+#    switch (owner: "Show the real state", 2026-12-05). The build ships no
+#    block list (scripts/install-blocklist.py installs one), so it reads "Ads
+#    and trackers are blocked on all sites" only when the subresource filter
+#    has indexed a ruleset, else "No block list installed: ads and trackers
+#    are not blocked". Then the Cyrillic lookalike warning's options (mode
+#    and allowed sites, patch 0016), moved here from Privacy and security so
+#    they are in one place only.
+#  - Extensions: a line that store extensions don't update automatically yet,
+#    and a link that opens the Chrome Web Store (address from C++,
+#    extension_urls::GetNewWebstoreLaunchURL(), https://chromewebstore.
+#    google.com/, the real host since 0018; GetWebstoreLaunchURL() gives the
+#    old chrome.google.com/webstore).
+#  - Keyboard shortcuts: a read-only list of LT's shortcuts (0012, 0015). The
+#    Cmd+T / Cmd+L command bar rows show only while the LtCommandBar feature
+#    is on (--disable-features=LtCommandBar gives Chromium's Cmd+T / Cmd+L
+#    back, 0015).
+# Files:
+#  - new chrome/browser/resources/settings/lt_page/: lt_page_index.{ts,
+#    html.ts,css} (settings-lt-page-index, after performance_page_index: a
+#    cr-view-manager with the views "memory" and "ltPage", shown together on
+#    routes.LT_BROWSER and routes.BASIC, searchable through
+#    SearchableViewContainerMixinLit) and lt_page.{ts,html.ts,css}
+#    (settings-lt-page: one settings-section per group, ids #spacesSection,
+#    #keepPinnedAwake, #privacySection, #adBlockLine, #extensionsSection,
+#    #extensionsUpdateLine, #webstoreLink, #shortcutsSection, #shortcuts with
+#    one .shortcut row per entry, a <kbd> and a label; the list is named by
+#    aria-label, the group title). The keys are not
+#    translated; they are written as macOS writes them. lt_lookalike.{ts,
+#    html.ts,css} (settings-lt-lookalike, rendered in #privacySection after
+#    #adBlockLine): 0016's block as it was in privacy_page.{html,ts}, with the
+#    same ids (#ltLookalike, #ltLookalikeMode, #ltLookalikeSites,
+#    #ltLookalikeNoSites, .lt-lookalike-remove buttons), strings, styles (now
+#    in lt_lookalike.css) and logic, on I18nMixinLit(
+#    PrefServiceObserverMixinLit(CrLitElement)). It is part of settings-lt-page,
+#    not a view of its own, because it sits inside the Privacy group.
+#    lt_page.ts imports it and lt_page.html.ts renders it.
+#  - chrome/browser/resources/settings/: BUILD.gn (the nine files), route.ts
+#    (LT_BROWSER, path /ltBrowser, section ltBrowser, not created where
+#    pageVisibility.ltBrowser is false), router.ts (SettingsRoutes.LT_BROWSER),
+#    page_visibility.ts (ltBrowser, false in guest windows like performance),
+#    settings_menu/settings_menu.html (first item, icon settings20:web; no menu
+#    metric, settings_menu.ts records nothing for unknown paths),
+#    settings_main/settings_main.{html,ts} (the view, first, so it also comes
+#    first in search results). chrome://settings/ still opens on the People
+#    section (getTopLevelRoute() unchanged): "on top" means first in the menu.
+#  - performance_page/performance_page_index.{html.ts,ts}: settings-memory-page,
+#    its import and 'memory' in showDefaultViews_ removed, so Memory Saver is
+#    in one place only; performance_page/memory_page.html.ts: page-title is
+#    $i18n{ltTabsTitle}.
+#  - chrome/app/settings_strings.grdp: 22 messages IDS_SETTINGS_LT_*;
+#    chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc:
+#    AddLtBrowserStrings() with their keys, ltWebstoreUrl,
+#    ltCommandBarEnabled and ltAdBlockListInstalled: true when
+#    g_browser_process->subresource_filter_ruleset_service()'s
+#    GetMostRecentlyIndexedVersion() (the version it records in Local State
+#    after indexing) is valid and in the current format. It is read when
+#    Settings loads, so a list indexed while Settings is open shows after a
+#    reload (the dep comes through //chrome/browser/subresource_filter's
+#    public deps). chrome/browser/ui/webui/settings/BUILD.gn: deps on
+#    //chrome/browser/browserlt/command_bar (kLtCommandBar) and
+#    //extensions/common (extension_urls.h was only included for Google
+#    Chrome branding).
+#  - chrome/app/resources/generated_resources_nl.xtb: the Dutch (informal) of
+#    18 messages; ids from grit's GenerateMessageId (tools/grit/grit/extern/
+#    tclib.py), none in the file before. "Privacy", "Extensions" ("Extensies"),
+#    "Keyboard shortcuts" ("Sneltoetsen") and "Split view" ("Gesplitste
+#    weergave") already had the wanted Dutch under the same id. The hunks are
+#    not next to lines of 0016, 0017 or 0019.
+#  - chrome/browser/extensions/api/settings_private/prefs_util.cc: allowlists
+#    browserlt.spaces.keep_pinned_tabs_awake (boolean), by its literal name:
+#    //chrome/browser/browserlt/spaces cannot be a dep of
+#    //chrome/browser/extensions (spaces depends on //chrome/browser/sessions,
+#    which depends on //chrome/browser/extensions). Away from 0016's lines.
+#  - chrome/browser/ui/performance_controls/memory_saver_bubble_delegate.cc:
+#    the Memory Saver bubble's settings link opens ltBrowser instead of
+#    performance. The other kPerformanceSubPage callers (menu command, browser
+#    action, user education) still open Performance, which keeps Speed and
+#    Battery. Its webui_url_constants.h include, unused since, is removed.
+# 0016's Settings UI (its privacy_page.{html,ts} hunks) was taken out of 0016
+# itself on 2026-12-05 (owner: "Edit 0016"), because the build checks each
+# patch alone against the tree and a later patch cannot remove an earlier
+# one's lines. So this patch does not touch privacy_page. The only markup it
+# removes is upstream's (settings-memory-page in performance_page_index), and
+# it adds no line next to the lines of 0016, 0017 or 0019; every patch of the
+# series reverses cleanly with -F0.
+# Tested with tests/settings/lt_section_macos.py (fresh profiles, English and
+# Dutch, read from the page): LT Browser first in the menu; the five group
+# titles in order; Memory Saver under the section and not on
+# chrome://settings/performance; the switch off in a fresh profile and writing
+# the pref both ways; with two Spaces and a pinned tab in the hidden one, the
+# switch changes that tab's auto_discardable on the Spaces debug page at once,
+# both ways, without a restart; the ad-block line in a fresh profile reads the
+# no-list text, and in a profile given a one-rule list by
+# scripts/install-blocklist.py (indexed by the browser) the blocked text, no
+# link; the extensions
+# line, no switch in that group, the store link opening a tab on
+# https://chromewebstore.google.com/ (network blocked by host resolver rules,
+# only the address read); the ten shortcut rows and the list's aria-label;
+# eight rows with
+# --disable-features=LtCommandBar; a settings search for the Memory Saver label
+# highlights it in the LT section and not in Performance; the lookalike block
+# (#ltLookalikeMode) under the LT section and no #ltLookalike on
+# chrome://settings/privacy; the "never" radio button sets
+# browserlt.lookalike_warning.mode to 0 and "lookalike letters" to 1; a
+# settings search for the block's title ("Lookalike addresses" / "Nagemaakte
+# adressen") highlights it only in the LT section. Also run:
+# tests/lookalike/lookalike_macos.py (now on chrome://settings/ltBrowser: mode
+# radio buttons and remove buttons of allowed sites, with the warning page),
+# tests/lookalike/no_network_macos.py, tests/sleeping/settings_labels_macos.py
+# (now on chrome://settings/ltBrowser); for Task 1 also
+# tests/spaces/sleeping_macos.py and tests/rebrand/test_rebrand_strings.py;
+# tests/adblock/proof_macos.py (blocking itself unchanged).
+# Not verified by running: the Memory Saver bubble's settings link (the bubble
+# cannot be opened without a screen; checked by reading the code only), what
+# the section looks like (including the lookalike block's icon and list in its
+# new place; its first .settings-box may draw a separator line under
+# #adBlockLine), the guest-window case, the ad-block line changing while
+# Settings stays open (it is read at load; checked only after a reload), and
+# a block list from the component updater (never fetched in this build). Left
+# as is: the comment in 0016's
+# chrome/app/lookalike_warning_strings.grdp still says the block is in
+# Settings > Privacy and security (0016's other hunks stay byte-identical by
+# the owner's rule).
+--- a/chrome/app/resources/generated_resources_nl.xtb
++++ b/chrome/app/resources/generated_resources_nl.xtb
+@@ -1159,6 +1159,7 @@
+ <translation id="1881445033931614352">Toetsenbordindeling</translation>
+ <translation id="1881577802939775675">{COUNT,plural, =1{Item}other{# items}}</translation>
+ <translation id="188177382966899059">Deep Search</translation>
++<translation id="1882542264249778872">Opdrachtbalk, openen in nieuw tabblad</translation>
+ <translation id="1884340228047885921">Huidige zichtbaarheidsinstelling is 'Sommige contacten'</translation>
+ <translation id="1884705339276589024">Grootte van Linux-schijf aanpassen</translation>
+ <translation id="1885066963699478692">XML-bestanden die worden gebruikt om het beleid in te stellen.</translation>
+@@ -1185,6 +1186,7 @@
+ <translation id="1901303067676059328">&amp;Alles selecteren</translation>
+ <translation id="1901760057081700494">De tijdzone is op dit moment ingesteld op <ph name="TIME_ZONE_ENTRY" />. Als je de tijdzone automatisch wilt updaten, <ph name="BEGIN_LINK" />zet je locatietoegang voor het systeem aan<ph name="END_LINK" />.</translation>
+ <translation id="1903124137025773109">Met je woonadres kun je meer gedaan krijgen in Google-services, zoals relevantere zoekresultaten en routes in Google Maps. Je kunt je adres bewerken of verwijderen in je <ph name="BEGIN_LINK" />Google-account<ph name="END_LINK" /> <ph name="USERNAME" />.</translation>
++<translation id="1903650001401509750">Opdrachtbalk, openen in dit tabblad</translation>
+ <translation id="1904580727789512086">De URL's die je bezoekt, worden opgeslagen in je Google-account</translation>
+ <translation id="190530012637606145">Waarschuwt je voor alle niet-beveiligde verbindingen, waaronder privé-intranetten</translation>
+ <translation id="1906181697255754968">Sites vragen meestal toegang tot bestanden en mappen op je apparaat voor functies zoals het automatisch opslaan van je werk</translation>
+@@ -1710,6 +1712,7 @@
+ <translation id="2300383962156589922"><ph name="APP_NAME" /> aanpassen en beheren</translation>
+ <translation id="2300434721407965566">Stopt met opladen bij 80% zodat de batterij langer meegaat.</translation>
+ <translation id="2301382460326681002">Hoofddirectory van extensie is ongeldig.</translation>
++<translation id="2302670837242249467">Extensies uit de Chrome Web Store worden nog niet automatisch bijgewerkt</translation>
+ <translation id="2304820083631266885">Planeet</translation>
+ <translation id="2305202347479035002">Hoe het werkt</translation>
+ <translation id="2306794767168143227">Opslaan in <ph name="BRAND" /> op dit apparaat</translation>
+@@ -2367,6 +2370,7 @@
+ <translation id="2788135150614412178">+</translation>
+ <translation id="2789486458103222910">OK</translation>
+ <translation id="2790112944253231361">heeft dit tabblad gewijzigd</translation>
++<translation id="2790751080141372296">Volgend of vorig tabblad</translation>
+ <translation id="2791529110887957050">Linux verwijderen</translation>
+ <translation id="2792465461386711506">Zet de Chrome-synchronisatie aan om recente Chrome-tabbladen van je telefoon te bekijken</translation>
+ <translation id="2792697226874849938">Beperkingsafbeelding</translation>
+@@ -3084,6 +3088,7 @@
+ <translation id="332376831173229695">{NUM_SITES,plural, =1{Ter bescherming van je gegevens zijn de rechten voor één site verwijderd}other{Ter bescherming van je gegevens zijn de rechten voor sommige sites verwijderd}}</translation>
+ <translation id="3325930488268995856">Gekoppeld aan Microsoft OneDrive</translation>
+ <translation id="3325995804968971809">Stijl</translation>
++<translation id="3326655241685890930">Spaces</translation>
+ <translation id="3328489342742826322">Als je herstelt vanuit een back-up, worden bestaande Linux-apps en gegevens in je map met Linux-bestanden verwijderd.</translation>
+ <translation id="3331321258768829690">(<ph name="UTCOFFSET" />) <ph name="LONGTZNAME" /> (<ph name="EXEMPLARCITY" />)</translation>
+ <translation id="3331974543021145906">App-informatie</translation>
+@@ -3356,6 +3361,7 @@
+ <translation id="3532521178906420528">Verbinding met netwerk maken...</translation>
+ <translation id="3532852121563960103">{NUM_OF_FILES,plural, =1{1 bestand verplaatsen naar <ph name="CLOUD_PROVIDER" />}other{{NUM_OF_FILES} bestanden verplaatsen naar <ph name="CLOUD_PROVIDER" />}}</translation>
+ <translation id="353316712352074340"><ph name="WINDOW_TITLE" />: audio uitgezet</translation>
++<translation id="3534898441227660391">Geen blokkeerlijst geïnstalleerd: advertenties en trackers worden niet geblokkeerd</translation>
+ <translation id="3537099313456411235">Koppel <ph name="SPAN_START" /><ph name="DRIVE_ACCOUNT_EMAIL" /><ph name="SPAN_END" /> om toegang te krijgen tot je Drive-bestanden in de app Bestanden</translation>
+ <translation id="3539537154248488260">Inspiratie aan-/uitzetten</translation>
+ <translation id="3539791442352537591">Er is een fout opgetreden bij het opslaan van de wijziging in de vertrouwensstatus</translation>
+@@ -3440,6 +3446,7 @@
+ <translation id="3593953853060020305">Toestaan dat deze site <ph name="FILE_NAME" /> bewerkt?</translation>
+ <translation id="3593965109698325041">Naambeperkingen voor certificaten</translation>
+ <translation id="3596012367874587041">App-instellingen</translation>
++<translation id="3597526190481106535">Tabblad vastzetten of losmaken</translation>
+ <translation id="3599221874935822507">Verhoogd</translation>
+ <translation id="3600051066689725006">Informatie over webverzoek</translation>
+ <translation id="3600181948754917646">Release-opmerkingen voor Chrome Enterprise</translation>
+@@ -4635,6 +4642,7 @@
+ <translation id="4493167769966437077"><ph name="LANGUAGE_NAME" /> verwijderen uit de lijst met talen waarvoor nooit een vertaling wordt aangeboden</translation>
+ <translation id="4495002167047709180">Deze extensie toestaan op <ph name="SITE" />?</translation>
+ <translation id="4495419450179050807">Niet op deze pagina bekijken</translation>
++<translation id="4496218120149505868">Advertenties en trackers worden op alle sites geblokkeerd</translation>
+ <translation id="4500055235123625757">Gemini kan vragen beantwoorden over de video of audio die je hebt afgespeeld op <ph name="LINK_BEGIN" />bepaalde websites<ph name="LINK_END" />.</translation>
+ <translation id="4500647907053779331">&amp;Selectie vertalen naar het <ph name="LANGUAGE" /></translation>
+ <translation id="4501530680793980440">Verwijderen bevestigen</translation>
+@@ -7144,6 +7152,7 @@
+ <translation id="6453306703004115497">Vertaald naar het <ph name="LANGUAGE" /></translation>
+ <translation id="6453687572758515877">Alle tabbladen groeperen</translation>
+ <translation id="6453921811609336127">Als je wilt overschakelen naar de volgende invoermethode, druk je op <ph name="BEGIN_SHORTCUT" /><ph name="BEGIN_CTRL" />Ctrl<ph name="END_CTRL" /><ph name="SEPARATOR1" /><ph name="BEGIN_SHIFT" />Shift<ph name="END_SHIFT" /><ph name="SEPARATOR2" /><ph name="BEGIN_SPACE" />spatiebalk<ph name="END_SPACE" /><ph name="END_SHORTCUT" /></translation>
++<translation id="6454188643044176018">Chrome Web Store openen</translation>
+ <translation id="645433497989692531">Hiermee worden je browsegegevens op dit apparaat definitief verwijderd. Als je de gegevens wilt herstellen, log je in als</translation>
+ <translation id="6454456397828627257">Naast elkaar</translation>
+ <translation id="6455264371803474013">Op specifieke sites</translation>
+@@ -8172,6 +8181,7 @@
+ <translation id="7223952304612664117">Hiermee kunnen systeemservices Locatienauwkeurigheid gebruiken om je locatie te bepalen. Locatienauwkeurigheid gebruikt informatie over draadloze signalen en sensoren om de apparaatlocatie te schatten.</translation>
+ <translation id="7225082563376899794">Windows Hello gebruiken bij het invullen van wachtwoorden</translation>
+ <translation id="7226163413959353072">AI-assistent die onder andere belangrijke conclusies geeft, concepten verduidelijkt en antwoorden vindt</translation>
++<translation id="7227369441687317888">Space 1 tot 9 tonen</translation>
+ <translation id="7227458944009118910">Hieronder vermelde apps kunnen ook protocollinks verwerken. Andere apps vragen om toestemming.</translation>
+ <translation id="7231260028442989757">Bekijk, sluit en beantwoord meldingen van je telefoon</translation>
+ <translation id="7231347196745816203">Je telefoon gebruiken om je <ph name="DEVICE_TYPE" /> te ontgrendelen.</translation>
+@@ -8301,6 +8311,7 @@
+ <translation id="7330533963640151632">Instellingen voor <ph name="FEATURE_NAME" /> voor het apparaat van <ph name="USER_NAME" />, delen via het account <ph name="USER_EMAIL" />.</translation>
+ <translation id="733058866272972585">Deze site mag geen ID's gebruiken om beveiligde content af te spelen.</translation>
+ <translation id="7331646370422660166">alt + pijl-omlaag</translation>
++<translation id="7331966555445854172">Zijbalk tonen of verbergen</translation>
+ <translation id="7332053360324989309">Specifieke worker: <ph name="SCRIPT_URL" /></translation>
+ <translation id="7333388112938984914">Kan geen bestanden uploaden via een verbinding met datalimiet.</translation>
+ <translation id="7335974957018254119">Spellingcontrole gebruiken voor</translation>
+@@ -8726,6 +8737,7 @@
+ <translation id="7651784568388208829">Telefoonhub-taakvoortzetting</translation>
+ <translation id="7652954539215530680">Een pincode instellen</translation>
+ <translation id="7653354650639364202">{0,plural, =1{Geïsoleerd venster sluiten}other{Geïsoleerd venster sluiten (# vensters)}}</translation>
++<translation id="7653382216398183963">Anders kunnen ze gaan slapen zoals andere tabbladen</translation>
+ <translation id="7654941827281939388">Dit account wordt al gebruikt op deze computer.</translation>
+ <translation id="7655411746932645568">Sites kunnen vragen of ze verbinding mogen maken met seriële poorten</translation>
+ <translation id="7657090467145778067">Kleine besparingen</translation>
+@@ -8840,6 +8852,7 @@
+ <translation id="7728465250249629478">Taal van apparaat wijzigen</translation>
+ <translation id="7728570244950051353">Scherm vergrendelen vanuit slaapmodus</translation>
+ <translation id="7728668285692163452">Wijziging van kanaal wordt later toegepast</translation>
++<translation id="7729289759603299286">Volgende of vorige Space</translation>
+ <translation id="7730449930968088409">De content van je scherm vastleggen</translation>
+ <translation id="7730683939467795481">Deze pagina is gewijzigd door de extensie '<ph name="EXTENSION_NAME" />'</translation>
+ <translation id="7735558909644181051">Tussencertificaten</translation>
+@@ -9303,6 +9316,7 @@
+ <translation id="8070662218171013510">Haptische feedback</translation>
+ <translation id="8071432093239591881">Afdrukken als afbeelding</translation>
+ <translation id="8075044377771022666">Voettekst</translation>
++<translation id="8076492880354921740">Tabbladen</translation>
+ <translation id="8076835018653442223">Toegang tot lokale bestanden op je apparaat is ingetrokken door je beheerder</translation>
+ <translation id="8077120325605624147">Elke site die je bezoekt, kan elke advertentie aan je tonen</translation>
+ <translation id="8077749280021225629">Ook browsegegevens verwijderen (<ph name="URL" />). Als je dit doet, word je uitgelogd bij <ph name="DOMAIN" />. <ph name="LEARN_MORE" /></translation>
+@@ -9510,6 +9524,7 @@
+ <translation id="8228783756378591900">Dit document checken op basis van het beveiligingsbeleid van je organisatie...</translation>
+ <translation id="8230134520748321204">Wachtwoord opslaan voor <ph name="ORIGIN" />?</translation>
+ <translation id="8230326817897075865"><ph name="CREDENTIAL_TYPE" /> verwijderen</translation>
++<translation id="8230360260903516093">Vastgezette tabbladen in andere Spaces wakker houden</translation>
+ <translation id="8230446983261649357">Niet toestaan dat sites afbeeldingen bekijken</translation>
+ <translation id="8231438895476693774">Tabblad toevoegen aan nieuwe gesplitste weergave</translation>
+ <translation id="823226567613548870">je <ph name="BRAND" />-gegevens verwijderen</translation>
+@@ -10058,6 +10073,7 @@
+ <translation id="8656888282555543604">Brailleregistratie aanzetten</translation>
+ <translation id="8657393004602556571">Wil je de feedback verwijderen?</translation>
+ <translation id="8657542881463614516">Een swipegebaar gebruiken om tussen pagina's te navigeren</translation>
++<translation id="8658441765678597558">Adres van de pagina kopiëren</translation>
+ <translation id="865857184419171576">Ondertiteling vertalen naar het</translation>
+ <translation id="865936634714975126">Voeg een queryparameter toe in de URL om typen te selecteren bij het laden van de pagina. Voorbeeld: chrome://device-log/?types=Bluetooth,USB</translation>
+ <translation id="8659609431223166673">Venster omlaag verplaatst</translation>
+@@ -10153,6 +10169,7 @@
+ <translation id="8714838604780058252">Achtergrondbeelden</translation>
+ <translation id="871515167518607670">Kies een apparaat. Open daarna Chrome op dat apparaat om de pagina te bekijken.</translation>
+ <translation id="8715480913140015283">Achtergrondtabblad gebruikt je camera</translation>
++<translation id="8715548065732069095">Pagina opslaan als</translation>
+ <translation id="8716050156658570300">Sites kunnen vragen of ze bewegings- en lichtsensoren mogen gebruiken</translation>
+ <translation id="8716067129332848360">Organisator tonen</translation>
+ <translation id="8717864919010420084">Link kopiëren</translation>
+@@ -10182,6 +10199,7 @@
+ <translation id="8734755021067981851">Er zijn geen USB-apparaten aangesloten.</translation>
+ <translation id="8735290640701782320">Je taak checken</translation>
+ <translation id="8736288397686080465">Deze site is geüpdatet op de achtergrond.</translation>
++<translation id="873678676793117004">LT Browser</translation>
+ <translation id="8737709691285775803">Shill</translation>
+ <translation id="8737914367566358838">Kies de taal waarnaar je de pagina wilt vertalen</translation>
+ <translation id="8737966899544698733">Locatienauwkeurigheid (alleen Android)</translation>
+--- a/chrome/app/settings_strings.grdp
++++ b/chrome/app/settings_strings.grdp
+@@ -4543,5 +4543,72 @@
+   </message>
+   <message name="IDS_SETTINGS_DICTATION_SHORTCUT_CLEAR_LABEL" translateable="false" desc="Accessibility label for the clear keyboard shortcut button icon.">
+     Clear keyboard shortcut
++  </message>
++  <!-- BrowserLT: the LT Browser section (patch 0021). -->
++  <message name="IDS_SETTINGS_LT_BROWSER_PAGE_TITLE" desc="Name of the BrowserLT settings section that holds LT Browser's own settings, first in the settings menu">
++    LT Browser
++  </message>
++  <message name="IDS_SETTINGS_LT_TABS_TITLE" desc="BrowserLT: title of the group in the LT Browser settings section that holds Memory Saver (when inactive tabs go to sleep)">
++    Tabs
++  </message>
++  <message name="IDS_SETTINGS_LT_SPACES_TITLE" desc="BrowserLT: title of the group in the LT Browser settings section about Spaces (named sets of tabs)">
++    Spaces
+   </message>
++  <message name="IDS_SETTINGS_LT_KEEP_PINNED_AWAKE_LABEL" desc="BrowserLT: label of the switch that keeps the pinned tabs of Spaces that are not shown from going to sleep">
++    Keep pinned tabs in other Spaces awake
++  </message>
++  <message name="IDS_SETTINGS_LT_KEEP_PINNED_AWAKE_SUB_LABEL" desc="BrowserLT: line under the switch that keeps the pinned tabs of other Spaces awake, saying what happens when it is off">
++    Otherwise they can go to sleep like other tabs
++  </message>
++  <message name="IDS_SETTINGS_LT_PRIVACY_TITLE" desc="BrowserLT: title of the privacy group in the LT Browser settings section">
++    Privacy
++  </message>
++  <message name="IDS_SETTINGS_LT_AD_BLOCK_LINE" desc="BrowserLT: line in the LT Browser settings section saying that the built-in blocker blocks ads and trackers on every site (shown when a block list is installed)">
++    Ads and trackers are blocked on all sites
++  </message>
++  <message name="IDS_SETTINGS_LT_AD_BLOCK_LINE_NO_LIST" desc="BrowserLT: line in the LT Browser settings section, shown instead of the ad-block line when the built-in blocker has no block list, so nothing is blocked">
++    No block list installed: ads and trackers are not blocked
++  </message>
++  <message name="IDS_SETTINGS_LT_EXTENSIONS_TITLE" desc="BrowserLT: title of the extensions group in the LT Browser settings section">
++    Extensions
++  </message>
++  <message name="IDS_SETTINGS_LT_EXTENSIONS_UPDATE_LINE" desc="BrowserLT: line in the LT Browser settings section saying that extensions installed from the Chrome Web Store are not updated automatically">
++    Extensions from the Chrome Web Store don't update automatically yet
++  </message>
++  <message name="IDS_SETTINGS_LT_WEBSTORE_LINK" desc="BrowserLT: link in the LT Browser settings section that opens the Chrome Web Store in a new tab">
++    Open the Chrome Web Store
++  </message>
++  <message name="IDS_SETTINGS_LT_SHORTCUTS_TITLE" desc="BrowserLT: title of the read-only list of LT Browser's keyboard shortcuts">
++    Keyboard shortcuts
++  </message>
++  <message name="IDS_SETTINGS_LT_SHORTCUT_SHOW_SPACE" desc="BrowserLT: what the shortcut Control+1 to Control+9 does: show Space 1 to 9">
++    Show Space 1 to 9
++  </message>
++  <message name="IDS_SETTINGS_LT_SHORTCUT_NEXT_PREV_SPACE" desc="BrowserLT: what the shortcut Command+Option+Right/Left does">
++    Next or previous Space
++  </message>
++  <message name="IDS_SETTINGS_LT_SHORTCUT_NEXT_PREV_TAB" desc="BrowserLT: what the shortcut Command+Option+Down/Up does">
++    Next or previous tab
++  </message>
++  <message name="IDS_SETTINGS_LT_SHORTCUT_SIDEBAR" desc="BrowserLT: what the shortcut Command+S does">
++    Show or hide the sidebar
++  </message>
++  <message name="IDS_SETTINGS_LT_SHORTCUT_SAVE_PAGE" desc="BrowserLT: what the shortcut Command+Shift+S does: save the page to a file">
++    Save page as
++  </message>
++  <message name="IDS_SETTINGS_LT_SHORTCUT_PIN_TAB" desc="BrowserLT: what the shortcut Command+D does">
++    Pin or unpin the tab
++  </message>
++  <message name="IDS_SETTINGS_LT_SHORTCUT_COPY_URL" desc="BrowserLT: what the shortcut Command+Shift+C does: copy the address (URL) of the current page">
++    Copy the page's address
++  </message>
++  <message name="IDS_SETTINGS_LT_SHORTCUT_SPLIT_VIEW" desc="BrowserLT: what the shortcut Control+Shift+= does: show two tabs side by side">
++    Split view
++  </message>
++  <message name="IDS_SETTINGS_LT_SHORTCUT_COMMAND_BAR_NEW" desc="BrowserLT: what the shortcut Command+T does: open the command bar, a search pop-up whose result opens in a new tab">
++    Command bar, open in a new tab
++  </message>
++  <message name="IDS_SETTINGS_LT_SHORTCUT_COMMAND_BAR_CURRENT" desc="BrowserLT: what the shortcut Command+L does: open the command bar, a search pop-up whose result opens in the current tab">
++    Command bar, open in this tab
++  </message>
+ </grit-part>
+--- a/chrome/browser/extensions/api/settings_private/prefs_util.cc
++++ b/chrome/browser/extensions/api/settings_private/prefs_util.cc
+@@ -1335,6 +1335,14 @@
+       settings_api::PrefType::kBoolean;
+   (*s_allowlist)[prefs::kCpuPerformanceTierOverride] =
+       settings_api::PrefType::kNumber;
++
++  // BrowserLT: the Spaces switch of the "LT Browser" section. The name is
++  // browserlt::kKeepPinnedTabsAwakePref
++  // (chrome/browser/browserlt/spaces/space_service.h), written out because
++  // //chrome/browser/browserlt/spaces cannot be a dep here: it depends on
++  // //chrome/browser/sessions, which depends on //chrome/browser/extensions.
++  (*s_allowlist)["browserlt.spaces.keep_pinned_tabs_awake"] =
++      settings_api::PrefType::kBoolean;
+ 
+   // AI settings.
+   (*s_allowlist)[optimization_guide::prefs::GetSettingEnabledPrefName(
+--- a/chrome/browser/resources/settings/BUILD.gn
++++ b/chrome/browser/resources/settings/BUILD.gn
+@@ -299,6 +299,12 @@
+     "i18n_setup.ts",
+     "icons.html.ts",
+     "lazy_load.ts",
++    "lt_page/lt_lookalike.html.ts",
++    "lt_page/lt_lookalike.ts",
++    "lt_page/lt_page.html.ts",
++    "lt_page/lt_page.ts",
++    "lt_page/lt_page_index.html.ts",
++    "lt_page/lt_page_index.ts",
+     "metrics_browser_proxy.ts",
+     "on_startup_page/on_startup_browser_proxy.ts",
+     "on_startup_page/on_startup_page.html.ts",
+@@ -634,6 +640,9 @@
+     "languages_page/languages_page.css",
+     "languages_page/languages_page_index.css",
+     "languages_page/spell_check_page.css",
++    "lt_page/lt_lookalike.css",
++    "lt_page/lt_page.css",
++    "lt_page/lt_page_index.css",
+     "on_startup_page/startup_url_entry.css",
+     "on_startup_page/startup_urls_page.css",
+     "people_page/account_page.css",
+--- a/chrome/browser/resources/settings/page_visibility.ts
++++ b/chrome/browser/resources/settings/page_visibility.ts
+@@ -16,6 +16,7 @@
+   downloads?: boolean;
+   extensions?: boolean;
+   languages?: boolean;
++  ltBrowser?: boolean;
+   onStartup?: boolean;
+   people?: boolean;
+   performance?: boolean;
+@@ -57,6 +58,7 @@
+     downloads: false,
+     extensions: false,
+     languages: false,
++    ltBrowser: false,
+     onStartup: false,
+     people: false,
+     performance: false,
+@@ -91,6 +93,7 @@
+     a11y: true,
+     extensions: false,
+     languages: true,
++    ltBrowser: false,
+     performance: false,
+     yourSavedInfo: false,
+   };
+--- a/chrome/browser/resources/settings/performance_page/memory_page.html.ts
++++ b/chrome/browser/resources/settings/performance_page/memory_page.html.ts
+@@ -11,7 +11,7 @@
+ <settings-section
+     ?show-send-feedback-button="${this.showSendFeedbackButton_()}"
+     @send-feedback="${this.onSendFeedback_}"
+-    page-title="$i18n{memoryPageTitle}">
++    page-title="$i18n{ltTabsTitle}">
+   <settings-toggle-button id="toggleButton" @change="${this.onMemorySaverModeChange_}"
+       pref-key="performance_tuning.high_efficiency_mode.state"
+       label="$i18n{memorySaverModeLabel}"
+--- a/chrome/browser/resources/settings/performance_page/performance_page_index.html.ts
++++ b/chrome/browser/resources/settings/performance_page/performance_page_index.html.ts
+@@ -12,8 +12,6 @@
+   <settings-performance-page slot="view" id="performance">
+   </settings-performance-page>
+ 
+-  <settings-memory-page slot="view" id="memory"></settings-memory-page>
+-
+   <settings-battery-page slot="view" id="battery"
+       ?hidden="${!this.showBatterySettings_}">
+   </settings-battery-page>
+--- a/chrome/browser/resources/settings/performance_page/performance_page_index.ts
++++ b/chrome/browser/resources/settings/performance_page/performance_page_index.ts
+@@ -4,7 +4,6 @@
+ 
+ import 'chrome://resources/cr_elements/cr_view_manager/cr_view_manager.js';
+ import './battery_page.js';
+-import './memory_page.js';
+ import './performance_page.js';
+ import './speed_page.js';
+ 
+@@ -57,8 +56,7 @@
+ 
+   private showDefaultViews_() {
+     this.$.viewManager.switchViews(
+-        ['performance', 'memory', 'battery', 'speed'], 'no-animation',
+-        'no-animation');
++        ['performance', 'battery', 'speed'], 'no-animation', 'no-animation');
+   }
+ 
+   override connectedCallback() {
+--- a/chrome/browser/resources/settings/route.ts
++++ b/chrome/browser/resources/settings/route.ts
+@@ -308,6 +308,13 @@
+         loadTimeData.getString('performancePageTitle'));
+   }
+ 
++  // BrowserLT: the "LT Browser" section, first in the menu.
++  if (visibility.ltBrowser !== false) {
++    r.LT_BROWSER = r.BASIC.createSection(
++        '/ltBrowser', 'ltBrowser',
++        loadTimeData.getString('ltBrowserPageTitle'));
++  }
++
+   return r as unknown as SettingsRoutes;
+ }
+ 
+--- a/chrome/browser/resources/settings/router.ts
++++ b/chrome/browser/resources/settings/router.ts
+@@ -42,6 +42,7 @@
+   IDENTITY_DOCS: Route;
+   INLINE_CUE_MENU: Route;
+   LANGUAGES: Route;
++  LT_BROWSER: Route;
+   MANAGE_PROFILE: Route;
+   OFFER_WRITING_HELP: Route;
+   ON_STARTUP: Route;
+--- a/chrome/browser/resources/settings/settings_main/settings_main.html
++++ b/chrome/browser/resources/settings/settings_main/settings_main.html
+@@ -50,6 +50,16 @@
+ 
+ <cr-view-manager id="switcher"
+     show-all$="[[shouldShowAll_(inSearchMode_, lastRoute_)]]">
++  <template is="dom-if" if="[[showPage_(pageVisibility_.ltBrowser)]]">
++    <div slot="view" id="ltBrowser">
++      <template is="dom-if" if="[[renderPlugin_(
++          routes_.LT_BROWSER, lastRoute_, inSearchMode_)]]">
++        <settings-lt-page-index in-search-mode="[[inSearchMode_]]">
++        </settings-lt-page-index>
++      </template>
++    </div>
++  </template>
++
+   <template is="dom-if" if="[[showPage_(pageVisibility_.people)]]">
+     <div slot="view" id="people">
+       <template is="dom-if" if="[[renderPlugin_(
+--- a/chrome/browser/resources/settings/settings_main/settings_main.ts
++++ b/chrome/browser/resources/settings/settings_main/settings_main.ts
+@@ -14,6 +14,7 @@
+ import '../ai_page/ai_page_index.js';
+ import '../appearance_page/appearance_page_index.js';
+ import '../autofill_page/autofill_page_index.js';
++import '../lt_page/lt_page_index.js';
+ import '../on_startup_page/on_startup_page.js';
+ import '../people_page/people_page_index.js';
+ import '../performance_page/performance_page_index.js';
+--- a/chrome/browser/resources/settings/settings_menu/settings_menu.html
++++ b/chrome/browser/resources/settings/settings_menu/settings_menu.html
+@@ -2,6 +2,13 @@
+       <cr-menu-selector id="menu" selectable="a:not(#extensionsLink)"
+           attr-for-selected="href" @iron-activate="${this.onIronActivate_}"
+           @click="${this.onLinkClick_}" selected-attribute="selected">
++        <a role="menuitem" id="ltBrowser" href="/ltBrowser"
++            class="cr-nav-menu-item"
++            ?hidden="${this.shouldHideMenuItem_(this.pageVisibility_?.ltBrowser)}">
++          <cr-icon icon="settings20:web"></cr-icon>
++          <span class="menu-label">$i18n{ltBrowserPageTitle}</span>
++          <cr-ripple></cr-ripple>
++        </a>
+         <a role="menuitem"
+             id="people" href="/people"
+             ?hidden="${this.shouldHideMenuItem_(this.pageVisibility_?.people)}"
+--- a/chrome/browser/ui/performance_controls/memory_saver_bubble_delegate.cc
++++ b/chrome/browser/ui/performance_controls/memory_saver_bubble_delegate.cc
+@@ -12,7 +12,6 @@
+ #include "chrome/browser/ui/performance_controls/memory_saver_utils.h"
+ #include "chrome/browser/ui/performance_controls/performance_controls_metrics.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
+-#include "chrome/common/webui_url_constants.h"
+ #include "components/performance_manager/public/user_tuning/prefs.h"
+ 
+ MemorySaverBubbleDelegate::MemorySaverBubbleDelegate(
+@@ -24,7 +23,9 @@
+ }
+ 
+ void MemorySaverBubbleDelegate::OnSettingsClicked() {
+-  chrome::ShowSettingsSubPage(browser_, chrome::kPerformanceSubPage);
++  // BrowserLT: Memory Saver lives in the "LT Browser" section
++  // (chrome://settings/ltBrowser), not in Performance.
++  chrome::ShowSettingsSubPage(browser_, "ltBrowser");
+   close_action_ = MemorySaverBubbleActionType::kOpenSettings;
+ }
+ 
+--- a/chrome/browser/ui/webui/settings/BUILD.gn
++++ b/chrome/browser/ui/webui/settings/BUILD.gn
+@@ -205,6 +205,7 @@
+     "//chrome/browser/autofill",
+     "//chrome/browser/background/glic",
+     "//chrome/browser/bluetooth",
++    "//chrome/browser/browserlt/command_bar",
+     "//chrome/browser/browsing_data",
+     "//chrome/browser/browsing_data:constants",
+     "//chrome/browser/compose",
+@@ -347,6 +348,7 @@
+     "//components/webapps/isolated_web_apps:scheme",
+     "//components/webauthn/core/browser:passkey_model",
+     "//extensions/browser",
++    "//extensions/common",
+     "//services/device/public/cpp:device_features",
+     "//ui/base",
+     "//ui/webui/tracked_element",
+--- a/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
++++ b/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
+@@ -20,6 +20,7 @@
+ #include "chrome/browser/autofill/personal_data_manager_factory.h"
+ #include "chrome/browser/browser_process.h"
+ #include "chrome/browser/browser_process_platform_part.h"
++#include "chrome/browser/browserlt/command_bar/command_bar_features.h"
+ #include "chrome/browser/content_settings/host_content_settings_map_factory.h"
+ #include "chrome/browser/contextual_cueing/features.h"
+ #include "chrome/browser/file_system_access/chrome_file_system_access_permission_context.h"
+@@ -109,6 +110,8 @@
+ #include "components/signin/public/base/signin_switches.h"
+ #include "components/strings/grit/components_branded_strings.h"
+ #include "components/strings/grit/components_strings.h"
++#include "components/subresource_filter/content/browser/ruleset_service.h"
++#include "components/subresource_filter/core/browser/ruleset_version.h"
+ #include "components/subresource_filter/core/browser/subresource_filter_features.h"
+ #include "components/subscription_eligibility/subscription_eligibility_service.h"
+ #include "components/supervised_user/core/common/features.h"
+@@ -125,6 +128,7 @@
+ #include "content/public/common/content_features.h"
+ #include "content/public/common/content_switches.h"
+ #include "crypto/crypto_buildflags.h"
++#include "extensions/common/extension_urls.h"
+ #include "media/base/media_switches.h"
+ #include "net/base/url_util.h"
+ #include "net/net_buildflags.h"
+@@ -4629,6 +4633,65 @@
+       {"shortcutTypeAShortcut", IDS_TYPE_A_SHORTCUT},
+   };
+   html_source->AddLocalizedStrings(kShortcutInputStrings);
++}
++
++// BrowserLT: the "LT Browser" section (lt_page/). Memory Saver's own strings
++// are in AddPerformanceStrings().
++void AddLtBrowserStrings(content::WebUIDataSource* html_source) {
++  static constexpr webui::LocalizedString kLocalizedStrings[] = {
++      {"ltBrowserPageTitle", IDS_SETTINGS_LT_BROWSER_PAGE_TITLE},
++      {"ltTabsTitle", IDS_SETTINGS_LT_TABS_TITLE},
++      {"ltSpacesTitle", IDS_SETTINGS_LT_SPACES_TITLE},
++      {"ltKeepPinnedAwakeLabel", IDS_SETTINGS_LT_KEEP_PINNED_AWAKE_LABEL},
++      {"ltKeepPinnedAwakeSubLabel",
++       IDS_SETTINGS_LT_KEEP_PINNED_AWAKE_SUB_LABEL},
++      {"ltPrivacyTitle", IDS_SETTINGS_LT_PRIVACY_TITLE},
++      {"ltAdBlockLine", IDS_SETTINGS_LT_AD_BLOCK_LINE},
++      {"ltAdBlockLineNoList", IDS_SETTINGS_LT_AD_BLOCK_LINE_NO_LIST},
++      {"ltExtensionsTitle", IDS_SETTINGS_LT_EXTENSIONS_TITLE},
++      {"ltExtensionsUpdateLine", IDS_SETTINGS_LT_EXTENSIONS_UPDATE_LINE},
++      {"ltWebstoreLink", IDS_SETTINGS_LT_WEBSTORE_LINK},
++      {"ltShortcutsTitle", IDS_SETTINGS_LT_SHORTCUTS_TITLE},
++      {"ltShortcutShowSpace", IDS_SETTINGS_LT_SHORTCUT_SHOW_SPACE},
++      {"ltShortcutNextPrevSpace", IDS_SETTINGS_LT_SHORTCUT_NEXT_PREV_SPACE},
++      {"ltShortcutNextPrevTab", IDS_SETTINGS_LT_SHORTCUT_NEXT_PREV_TAB},
++      {"ltShortcutSidebar", IDS_SETTINGS_LT_SHORTCUT_SIDEBAR},
++      {"ltShortcutSavePage", IDS_SETTINGS_LT_SHORTCUT_SAVE_PAGE},
++      {"ltShortcutPinTab", IDS_SETTINGS_LT_SHORTCUT_PIN_TAB},
++      {"ltShortcutCopyUrl", IDS_SETTINGS_LT_SHORTCUT_COPY_URL},
++      {"ltShortcutSplitView", IDS_SETTINGS_LT_SHORTCUT_SPLIT_VIEW},
++      {"ltShortcutCommandBarNew", IDS_SETTINGS_LT_SHORTCUT_COMMAND_BAR_NEW},
++      {"ltShortcutCommandBarCurrent",
++       IDS_SETTINGS_LT_SHORTCUT_COMMAND_BAR_CURRENT},
++  };
++  html_source->AddLocalizedStrings(kLocalizedStrings);
++
++  // The store's real address (patch 0018); not written into the page's code.
++  // The new store (chromewebstore.google.com), not GetWebstoreLaunchURL()'s
++  // old chrome.google.com/webstore.
++  html_source->AddString("ltWebstoreUrl",
++                         extension_urls::GetNewWebstoreLaunchURL().spec());
++  // The shortcut list names Cmd+T and Cmd+L only while they open the command
++  // bar (patch 0015).
++  html_source->AddBoolean(
++      "ltCommandBarEnabled",
++      base::FeatureList::IsEnabled(browserlt::kLtCommandBar));
++  // The ad-block line shows the real state (patch 0007 turns the filter on,
++  // but the build ships no block list; scripts/install-blocklist.py installs
++  // one). True once the subresource filter has indexed a ruleset in the
++  // current format: the version it records in Local State after indexing.
++  // Read when Settings loads, so a list indexed while Settings is open shows
++  // after a reload.
++  subresource_filter::RulesetService* ruleset_service =
++      g_browser_process->subresource_filter_ruleset_service();
++  bool ad_block_list_installed = false;
++  if (ruleset_service) {
++    const subresource_filter::IndexedRulesetVersion version =
++        ruleset_service->GetMostRecentlyIndexedVersion();
++    ad_block_list_installed =
++        version.IsValid() && version.IsCurrentFormatVersion();
++  }
++  html_source->AddBoolean("ltAdBlockListInstalled", ad_block_list_installed);
+ }
+ 
+ }  // namespace
+@@ -4682,6 +4745,7 @@
+ 
+   policy_indicator::AddLocalizedStrings(html_source);
+   AddSecurityKeysStrings(html_source);
++  AddLtBrowserStrings(html_source);
+ 
+   html_source->UseStringsJs();
+ }
+--- /dev/null
++++ b/chrome/browser/resources/settings/lt_page/lt_lookalike.css
+@@ -0,0 +1,35 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++/* #css_wrapper_metadata_start
++ * #type=style-lit
++ * #import=chrome://resources/cr_elements/cr_shared_style_lit.css.js
++ * #import=chrome://resources/cr_elements/cr_shared_vars.css.js
++ * #import=../settings_shared_lit.css.js
++ * #include=cr-shared-style-lit settings-shared-lit
++ * #css_wrapper_metadata_end */
++
++/* The start icon as in cr-link-row, so the title lines up with the labels of
++   the rows around it. */
++#ltLookalikeIcon {
++  --iron-icon-fill-color: var(--cr-link-row-start-icon-color,
++      var(--google-grey-700));
++  display: flex;
++  flex-shrink: 0;
++  padding-inline-end: var(--cr-icon-button-margin-start);
++  width: var(--cr-link-row-icon-width, var(--cr-icon-size));
++}
++
++@media (prefers-color-scheme: dark) {
++  #ltLookalikeIcon {
++    --iron-icon-fill-color: var(--cr-link-row-start-icon-color,
++        var(--google-grey-500));
++  }
++}
++
++/* A long host wraps instead of pushing the remove button out. */
++#ltLookalikeSites .start {
++  min-width: 0;
++  overflow-wrap: anywhere;
++}
+--- /dev/null
++++ b/chrome/browser/resources/settings/lt_page/lt_lookalike.html.ts
+@@ -0,0 +1,68 @@
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this
++// file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++import {html} from '//resources/lit/v3_0/lit.rollup.js';
++import type {SettingsLtLookalikeElement} from './lt_lookalike.js';
++
++export function getHtml(this: SettingsLtLookalikeElement) {
++  // clang-format off
++  return html`<!--_html_template_start_-->
++<div id="ltLookalike">
++  <div class="settings-box two-line">
++    <cr-icon id="ltLookalikeIcon" icon="privacy:warning"></cr-icon>
++    <div class="flex">
++      <div id="ltLookalikeTitle" role="heading" aria-level="3">$i18n{ltLookalikeTitle}</div>
++      <div class="secondary">$i18n{ltLookalikeDescription}</div>
++    </div>
++  </div>
++  <div class="settings-box continuation">
++    <div id="ltLookalikeModeLabel">$i18n{ltLookalikeModeLabel}</div>
++  </div>
++  <div class="list-frame">
++    <settings-radio-group id="ltLookalikeMode"
++        .pref="${this.getLtLookalikeModePref_()}" no-set-pref
++        @change="${this.onLtLookalikeModeChange_}"
++        group-aria-label="$i18n{ltLookalikeModeLabel}">
++      <controlled-radio-button class="list-item" name="1"
++          pref-key="browserlt.lookalike_warning.mode"
++          label="$i18n{ltLookalikeModeLookalike}">
++      </controlled-radio-button>
++      <controlled-radio-button class="list-item" name="2"
++          pref-key="browserlt.lookalike_warning.mode"
++          label="$i18n{ltLookalikeModeAllCyrillic}">
++      </controlled-radio-button>
++      <controlled-radio-button class="list-item" name="0"
++          pref-key="browserlt.lookalike_warning.mode"
++          label="$i18n{ltLookalikeModeNever}">
++      </controlled-radio-button>
++    </settings-radio-group>
++  </div>
++  <div class="settings-box continuation">
++    <div id="ltLookalikeSitesLabel">$i18n{ltLookalikeAllowedSites}</div>
++  </div>
++  <div id="ltLookalikeSites" class="list-frame" role="list"
++      aria-labelledby="ltLookalikeSitesLabel">
++    ${this.getLtLookalikeSites_().length === 0 ? html`
++      <div id="ltLookalikeNoSites" class="list-item secondary"
++          role="listitem">
++        $i18n{ltLookalikeNoSites}
++      </div>
++    ` : html`${this.getLtLookalikeSites_().map(site => html`
++      <div class="list-item two-line" role="listitem">
++        <div class="start">
++          <div class="lt-lookalike-display">${site.display}</div>
++          <div class="secondary lt-lookalike-host">${site.host}</div>
++        </div>
++        <cr-button class="lt-lookalike-remove" data-host="${site.host}"
++            aria-label="${this.i18n('ltLookalikeRemoveA11y', site.display)}"
++            @click="${this.onLtLookalikeRemoveClick_}">
++          $i18n{ltLookalikeRemove}
++        </cr-button>
++      </div>
++    `)}`}
++  </div>
++</div>
++<!--_html_template_end_-->`;
++  // clang-format on
++}
+--- /dev/null
++++ b/chrome/browser/resources/settings/lt_page/lt_lookalike.ts
+@@ -0,0 +1,135 @@
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this
++// file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++// BrowserLT: the Cyrillic lookalike warning's options (patch 0016): the mode
++// and the allowed sites. Shown in the Privacy group of the "LT Browser"
++// section; until 2026-12-05 it was a block of the Privacy and security page.
++
++import 'chrome://resources/cr_elements/cr_button/cr_button.js';
++import 'chrome://resources/cr_elements/cr_icon/cr_icon.js';
++import 'chrome://resources/cr_elements/icons.html.js';
++import '../controls/controlled_radio_button.js';
++import '../controls/settings_radio_group.js';
++import '../privacy_icons.html.js';
++
++import {PrefService} from '/shared/settings/prefs2/pref_service.js';
++import {PrefServiceObserverMixinLit} from '/shared/settings/prefs2/pref_service_observer_mixin_lit.js';
++import {I18nMixinLit} from 'chrome://resources/cr_elements/i18n_mixin_lit.js';
++import {assert} from 'chrome://resources/js/assert.js';
++import {CrLitElement} from 'chrome://resources/lit/v3_0/lit.rollup.js';
++
++import type {SettingsRadioGroupElement} from '../controls/settings_radio_group.js';
++
++import {getCss} from './lt_lookalike.css.js';
++import {getHtml} from './lt_lookalike.html.js';
++
++// The lookalike warning's allowed sites, a dictionary from the canonical ASCII
++// host (punycode) to its Unicode form.
++const LT_LOOKALIKE_ALLOWED_SITES_PREF =
++    'browserlt.lookalike_warning.allowed_sites';
++// The lookalike warning's mode: 0 never, 1 lookalike letters (the default), 2
++// every Cyrillic letter. The browser reads any other value as 1.
++const LT_LOOKALIKE_MODE_PREF = 'browserlt.lookalike_warning.mode';
++const LT_LOOKALIKE_MODES = [0, 1, 2];
++const LT_LOOKALIKE_DEFAULT_MODE = 1;
++
++interface LtLookalikeSite {
++  host: string;
++  display: string;
++}
++
++const SettingsLtLookalikeElementBase =
++    I18nMixinLit(PrefServiceObserverMixinLit(CrLitElement));
++
++export class SettingsLtLookalikeElement extends SettingsLtLookalikeElementBase {
++  static get is() {
++    return 'settings-lt-lookalike';
++  }
++
++  static override get styles() {
++    return getCss();
++  }
++
++  override render() {
++    return getHtml.bind(this)();
++  }
++
++  static override get properties() {
++    return {
++      ltLookalikeSitesPref_: {type: Object},
++      ltLookalikeModePref_: {type: Object},
++    };
++  }
++
++  private accessor ltLookalikeSitesPref_:
++      chrome.settingsPrivate.PrefObject<Record<string, string>>|undefined;
++  private accessor ltLookalikeModePref_:
++      chrome.settingsPrivate.PrefObject<number>|undefined;
++  // What the mode's radio group shows: the mode pref with an out-of-range
++  // value read as the default, made again only when the pref changes.
++  private ltLookalikeModeShown_?: chrome.settingsPrivate.PrefObject<number>;
++  private ltLookalikeModeShownFrom_?:
++      chrome.settingsPrivate.PrefObject<number>;
++
++  override connectedCallback() {
++    super.connectedCallback();
++
++    this.mirrorPref(LT_LOOKALIKE_ALLOWED_SITES_PREF, 'ltLookalikeSitesPref_');
++    this.mirrorPref(LT_LOOKALIKE_MODE_PREF, 'ltLookalikeModePref_');
++  }
++
++  protected getLtLookalikeSites_(): LtLookalikeSite[] {
++    const sites = this.ltLookalikeSitesPref_?.value || {};
++    // In the order a reader expects: by the Unicode form, then by host.
++    return Object.keys(sites)
++        .map(host => ({host, display: sites[host] || host}))
++        .sort(
++            (a, b) => a.display.localeCompare(b.display) ||
++                (a.host < b.host ? -1 : a.host > b.host ? 1 : 0));
++  }
++
++  protected getLtLookalikeModePref_():
++      chrome.settingsPrivate.PrefObject<number> {
++    const pref = this.ltLookalikeModePref_;
++    if (!this.ltLookalikeModeShown_ || this.ltLookalikeModeShownFrom_ !== pref) {
++      const value = pref && LT_LOOKALIKE_MODES.includes(pref.value) ?
++          pref.value :
++          LT_LOOKALIKE_DEFAULT_MODE;
++      this.ltLookalikeModeShown_ = {
++        key: LT_LOOKALIKE_MODE_PREF,
++        type: chrome.settingsPrivate.PrefType.NUMBER,
++        ...pref,
++        value,
++      };
++      this.ltLookalikeModeShownFrom_ = pref;
++    }
++    return this.ltLookalikeModeShown_;
++  }
++
++  protected onLtLookalikeModeChange_() {
++    const group = this.shadowRoot.querySelector<SettingsRadioGroupElement>(
++        '#ltLookalikeMode');
++    assert(group);
++    const mode = Number(group.selected);
++    if (LT_LOOKALIKE_MODES.includes(mode)) {
++      PrefService.getInstance().setPrefValue(LT_LOOKALIKE_MODE_PREF, mode);
++    }
++  }
++
++  protected onLtLookalikeRemoveClick_(e: Event) {
++    const host = (e.currentTarget as HTMLElement).dataset['host'];
++    assert(host);
++    PrefService.getInstance().deletePrefDictEntry(
++        LT_LOOKALIKE_ALLOWED_SITES_PREF, host);
++  }
++}
++
++declare global {
++  interface HTMLElementTagNameMap {
++    'settings-lt-lookalike': SettingsLtLookalikeElement;
++  }
++}
++
++customElements.define(
++    SettingsLtLookalikeElement.is, SettingsLtLookalikeElement);
+--- /dev/null
++++ b/chrome/browser/resources/settings/lt_page/lt_page.css
+@@ -0,0 +1,23 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++/* #css_wrapper_metadata_start
++ * #type=style-lit
++ * #import=chrome://resources/cr_elements/cr_shared_style_lit.css.js
++ * #import=chrome://resources/cr_elements/cr_shared_vars.css.js
++ * #import=../settings_shared_lit.css.js
++ * #include=cr-shared-style-lit settings-shared-lit
++ * #css_wrapper_metadata_end */
++
++.shortcut kbd {
++  font-family: inherit;
++  /* The keys line up in one column. */
++  min-width: 120px;
++  padding-inline-end: 16px;
++  white-space: nowrap;
++}
++
++.shortcut-label {
++  flex: 1;
++}
+--- /dev/null
++++ b/chrome/browser/resources/settings/lt_page/lt_page.html.ts
+@@ -0,0 +1,47 @@
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this
++// file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++import {html} from '//resources/lit/v3_0/lit.rollup.js';
++import type {SettingsLtPageElement} from './lt_page.js';
++
++export function getHtml(this: SettingsLtPageElement) {
++  // clang-format off
++  return html`<!--_html_template_start_-->
++<settings-section id="spacesSection" page-title="$i18n{ltSpacesTitle}">
++  <settings-toggle-button id="keepPinnedAwake"
++      pref-key="browserlt.spaces.keep_pinned_tabs_awake"
++      label="$i18n{ltKeepPinnedAwakeLabel}"
++      sub-label="$i18n{ltKeepPinnedAwakeSubLabel}">
++  </settings-toggle-button>
++</settings-section>
++
++<settings-section id="privacySection" page-title="$i18n{ltPrivacyTitle}">
++  <div id="adBlockLine" class="cr-row first">${this.adBlockLine_}</div>
++  <settings-lt-lookalike id="lookalike"></settings-lt-lookalike>
++</settings-section>
++
++<settings-section id="extensionsSection"
++    page-title="$i18n{ltExtensionsTitle}">
++  <div id="extensionsUpdateLine" class="cr-row first">
++    $i18n{ltExtensionsUpdateLine}
++  </div>
++  <cr-link-row id="webstoreLink" external label="$i18n{ltWebstoreLink}"
++      @click="${this.onWebstoreLinkClick_}">
++  </cr-link-row>
++</settings-section>
++
++<settings-section id="shortcutsSection" page-title="$i18n{ltShortcutsTitle}">
++  <div id="shortcuts" role="list" aria-label="$i18n{ltShortcutsTitle}">
++    ${this.shortcuts_.map((item, index) => html`
++      <div id="${item.id}" role="listitem"
++          class="cr-row shortcut ${index === 0 ? 'first' : ''}">
++        <kbd>${item.keys}</kbd>
++        <span class="shortcut-label">${item.label}</span>
++      </div>
++    `)}
++  </div>
++</settings-section>
++<!--_html_template_end_-->`;
++  // clang-format on
++}
+--- /dev/null
++++ b/chrome/browser/resources/settings/lt_page/lt_page.ts
+@@ -0,0 +1,108 @@
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this
++// file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++// BrowserLT: LT's own groups in the "LT Browser" section: Spaces, Privacy
++// (with the lookalike warning's options), Extensions and Keyboard shortcuts.
++
++import '../controls/settings_toggle_button.js';
++import '../settings_page/settings_section.js';
++import 'chrome://resources/cr_elements/cr_link_row/cr_link_row.js';
++import './lt_lookalike.js';
++
++import {OpenWindowProxyImpl} from 'chrome://resources/js/open_window_proxy.js';
++import {CrLitElement} from 'chrome://resources/lit/v3_0/lit.rollup.js';
++
++import {loadTimeData} from '../i18n_setup.js';
++
++import {getCss} from './lt_page.css.js';
++import {getHtml} from './lt_page.html.js';
++
++export interface LtShortcut {
++  id: string;
++  // The keys as macOS writes them. Not translated.
++  keys: string;
++  label: string;
++}
++
++// LT's shortcuts (patches 0012 and 0015). Read-only.
++function shortcuts(): LtShortcut[] {
++  const list: LtShortcut[] = [
++    {id: 'shortcutShowSpace', keys: '⌃1 – ⌃9', label: 'ltShortcutShowSpace'},
++    {
++      id: 'shortcutNextPrevSpace',
++      keys: '⌘⌥→ / ⌘⌥←',
++      label: 'ltShortcutNextPrevSpace',
++    },
++    {
++      id: 'shortcutNextPrevTab',
++      keys: '⌘⌥↓ / ⌘⌥↑',
++      label: 'ltShortcutNextPrevTab',
++    },
++    {id: 'shortcutSidebar', keys: '⌘S', label: 'ltShortcutSidebar'},
++    {id: 'shortcutSavePage', keys: '⌘⇧S', label: 'ltShortcutSavePage'},
++    {id: 'shortcutPinTab', keys: '⌘D', label: 'ltShortcutPinTab'},
++    {id: 'shortcutCopyUrl', keys: '⌘⇧C', label: 'ltShortcutCopyUrl'},
++    {id: 'shortcutSplitView', keys: '⌃⇧=', label: 'ltShortcutSplitView'},
++  ];
++  // With the command bar off (--disable-features=LtCommandBar) Cmd+T and
++  // Cmd+L do what Chromium does, so the list does not mention them.
++  if (loadTimeData.getBoolean('ltCommandBarEnabled')) {
++    list.push(
++        {
++          id: 'shortcutCommandBarNew',
++          keys: '⌘T',
++          label: 'ltShortcutCommandBarNew',
++        },
++        {
++          id: 'shortcutCommandBarCurrent',
++          keys: '⌘L',
++          label: 'ltShortcutCommandBarCurrent',
++        });
++  }
++  return list.map(
++      s => ({id: s.id, keys: s.keys, label: loadTimeData.getString(s.label)}));
++}
++
++export class SettingsLtPageElement extends CrLitElement {
++  static get is() {
++    return 'settings-lt-page';
++  }
++
++  static override get styles() {
++    return getCss();
++  }
++
++  override render() {
++    return getHtml.bind(this)();
++  }
++
++  static override get properties() {
++    return {
++      shortcuts_: {type: Array},
++      adBlockLine_: {type: String},
++    };
++  }
++
++  protected accessor shortcuts_: LtShortcut[] = shortcuts();
++  // The real state: without a block list nothing is blocked (the build ships
++  // none; scripts/install-blocklist.py installs one). Read when Settings
++  // loads.
++  protected accessor adBlockLine_: string = loadTimeData.getString(
++      loadTimeData.getBoolean('ltAdBlockListInstalled') ?
++          'ltAdBlockLine' :
++          'ltAdBlockLineNoList');
++
++  protected onWebstoreLinkClick_() {
++    OpenWindowProxyImpl.getInstance().openUrl(
++        loadTimeData.getString('ltWebstoreUrl'));
++  }
++}
++
++declare global {
++  interface HTMLElementTagNameMap {
++    'settings-lt-page': SettingsLtPageElement;
++  }
++}
++
++customElements.define(SettingsLtPageElement.is, SettingsLtPageElement);
+--- /dev/null
++++ b/chrome/browser/resources/settings/lt_page/lt_page_index.css
+@@ -0,0 +1,20 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++/* #css_wrapper_metadata_start
++ * #type=style-lit
++ * #import=../settings_shared_lit.css.js
++ * #include=settings-shared-lit
++ * #css_wrapper_metadata_end */
++
++cr-view-manager [hidden-by-search],
++cr-view-manager[show-all] [slot=view][data-parent-view-id] {
++  display: none;
++}
++
++/* Necessary to display multiple cr-view-manager views (in this case "cards")
++   at the same time. */
++cr-view-manager [slot=view]:not(.closing) {
++  position: initial;
++}
+--- /dev/null
++++ b/chrome/browser/resources/settings/lt_page/lt_page_index.html.ts
+@@ -0,0 +1,16 @@
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this
++// file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++import {html} from '//resources/lit/v3_0/lit.rollup.js';
++import type {SettingsLtPageIndexElement} from './lt_page_index.js';
++
++export function getHtml(this: SettingsLtPageIndexElement) {
++  return html`<!--_html_template_start_-->
++<cr-view-manager id="viewManager" class="cr-centered-card-container"
++    ?show-all="${this.shouldShowAll}">
++  <settings-memory-page slot="view" id="memory"></settings-memory-page>
++  <settings-lt-page slot="view" id="ltPage"></settings-lt-page>
++</cr-view-manager>
++<!--_html_template_end_-->`;
++}
+--- /dev/null
++++ b/chrome/browser/resources/settings/lt_page/lt_page_index.ts
+@@ -0,0 +1,83 @@
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this
++// file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++// BrowserLT: the "LT Browser" section of Settings, first in the menu. Its
++// views are Memory Saver (moved here from Performance) and LT's own groups.
++
++import 'chrome://resources/cr_elements/cr_view_manager/cr_view_manager.js';
++import '../performance_page/memory_page.js';
++import './lt_page.js';
++
++import type {CrViewManagerElement} from 'chrome://resources/cr_elements/cr_view_manager/cr_view_manager.js';
++import {CrLitElement} from 'chrome://resources/lit/v3_0/lit.rollup.js';
++
++import {routes} from '../route.js';
++import {RouteObserverMixinLit} from '../router.js';
++import type {Route} from '../router.js';
++import type {SettingsPlugin} from '../settings_main/settings_plugin.js';
++import {SearchableViewContainerMixinLit} from '../settings_page/searchable_view_container_mixin_lit.js';
++
++import {getCss} from './lt_page_index.css.js';
++import {getHtml} from './lt_page_index.html.js';
++
++export interface SettingsLtPageIndexElement {
++  $: {
++    viewManager: CrViewManagerElement,
++  };
++}
++
++const SettingsLtPageIndexElementBase =
++    SearchableViewContainerMixinLit(RouteObserverMixinLit(CrLitElement));
++
++export class SettingsLtPageIndexElement extends SettingsLtPageIndexElementBase
++    implements SettingsPlugin {
++  static get is() {
++    return 'settings-lt-page-index';
++  }
++
++  static override get styles() {
++    return getCss();
++  }
++
++  override render() {
++    return getHtml.bind(this)();
++  }
++
++  private showDefaultViews_() {
++    this.$.viewManager.switchViews(
++        ['memory', 'ltPage'], 'no-animation', 'no-animation');
++  }
++
++  override currentRouteChanged(newRoute: Route, oldRoute?: Route) {
++    super.currentRouteChanged(newRoute, oldRoute);
++
++    // Need to wait for currentRouteChanged observers on child views to run
++    // first, before switching views.
++    queueMicrotask(() => {
++      switch (newRoute) {
++        case routes.LT_BROWSER:
++          this.showDefaultViews_();
++          break;
++        case routes.BASIC:
++          // Switch back to the default views in case they are part of search
++          // results.
++          this.showDefaultViews_();
++          break;
++        default:
++          // Nothing to do. Other parent elements are responsible for updating
++          // the displayed contents.
++          break;
++      }
++    });
++  }
++}
++
++declare global {
++  interface HTMLElementTagNameMap {
++    'settings-lt-page-index': SettingsLtPageIndexElement;
++  }
++}
++
++customElements.define(
++    SettingsLtPageIndexElement.is, SettingsLtPageIndexElement);

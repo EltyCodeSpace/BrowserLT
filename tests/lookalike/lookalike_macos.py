@@ -15,7 +15,7 @@ http://xn--pple-43d.com:<port>/ and the like without touching the network.
 and that would be mapped to the http server too.) The
 server logs the host and path of every request it gets. Preferences are read
 from chrome://prefs-internals, the mode is set through the radio group in
-chrome://settings/privacy, and allowed sites are removed there with their
+chrome://settings/ltBrowser, and allowed sites are removed there with their
 .lt-lookalike-remove button. The warning page's buttons are found by id:
 #primary-button (the safe way out) and #proceed-button ("Toch doorgaan").
 
@@ -130,7 +130,7 @@ EXAMPLE = "example.com"
 REAL = "apple.com"
 
 SITES = "allowed_sites"
-SETTINGS = "chrome://settings/privacy"
+SETTINGS = "chrome://settings/ltBrowser"
 PREFS = "chrome://prefs-internals/"
 
 H1_SUGGEST = "Bedoelde je apple.com?"
@@ -147,6 +147,14 @@ function deep(root, sel) {
     if (el.shadowRoot) { const f = deep(el.shadowRoot, sel); if (f) return f; }
   }
   return null;
+}
+"""
+
+# The LT Browser section, where the lookalike block lives (patch 0021).
+LT_ROOT = """
+function ltRoot() {
+  const index = deep(document, 'settings-lt-page-index');
+  return index && index.shadowRoot ? index.shadowRoot : null;
 }
 """
 
@@ -440,8 +448,10 @@ class Browser:
     def settings_radio(self, value):
         """Clicks the mode radio button with name `value` in the Settings tab
         (current). Returns its label."""
-        return self.js(DEEP + """
-          const g = deep(document, '#ltLookalikeMode');
+        return self.js(DEEP + LT_ROOT + """
+          const root = ltRoot();
+          if (!root) return null;
+          const g = deep(root, '#ltLookalikeMode');
           if (!g) return null;
           const r = [...g.querySelectorAll('controlled-radio-button')]
               .find(x => x.name === arguments[0]);
@@ -453,8 +463,10 @@ class Browser:
         """Clicks the remove button of `host` in the Settings tab (current).
         Returns the row's display text, or None when there is no row."""
         for _ in range(seconds * 4):
-            shown = self.js(DEEP + """
-              const b = deep(document, '.lt-lookalike-remove[data-host="' + arguments[0] + '"]');
+            shown = self.js(DEEP + LT_ROOT + """
+              const root = ltRoot();
+              if (!root) return null;
+              const b = deep(root, '.lt-lookalike-remove[data-host="' + arguments[0] + '"]');
               if (!b) return null;
               const row = b.closest('[role=listitem]');
               const display = row && row.querySelector('.lt-lookalike-display');
