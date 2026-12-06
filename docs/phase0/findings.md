@@ -44,7 +44,8 @@ Builds referred to below:
   is recorded as the project owner's question, not answered.
 - EasyList and EasyPrivacy are dual GPL-3.0-or-later / CC-BY-SA-3.0. The
   licence files the page mentions were not found; the terms are only partly
-  verified. No list is shipped.
+  verified. The list has been shipped since 2026-12-05 (EasyList + EasyPrivacy,
+  refreshed each build); the licence question is still open (#20).
 - H.264/AAC are switched on in the upstream macOS build we use
   (`proprietary_codecs` / `ffmpeg_branding="Chrome"`). Distributing them is
   the owner's decision.
@@ -151,6 +152,6 @@ The decision is the project owner's.
 ## Open items carried into phase 1
 
 - Chrome memory comparison; settings step and packet capture in the
-  phone-home gate; full-size block list; update rehearsal on the next upstream
+  phone-home gate; full-size block list (done 2026-12-05); update rehearsal on the next upstream
   release; preparing the source tree from nothing; the other four targets.
 - About 700 interface strings still say "Chromium".

@@ -67,7 +67,9 @@ Optional: re-show the "Ads" site-settings category. That is TypeScript in ungoog
 
 ### Patch (b): load a ruleset shipped inside the app
 
-The existing component installer may already do this with no code change:
+**Result: the preinstalled path is used and no patch is needed.** The build (`scripts/bundle-blocklist.py`) puts the converted EasyList and EasyPrivacy in `Unindexed Rules/` inside the framework's `Libraries` folder, and a fresh profile indexes that version within about 13 s and blocks with it. Proof: `tests/adblock/bundled_macos.py` (Local State version, a blocked and a control image, the Settings line, and an existing profile that moves from an older list to the bundled one). Two things the test showed: with `--disable-component-update` the browser loads no list at all (neither the bundled nor a profile one), and a bundled list newer than a profile's installed list wins at the next start. The reasoning that led there:
+
+The existing component installer does this with no code change:
 
 - At startup it looks for a preinstalled copy first: `PathService::Get(DIR_COMPONENT_PREINSTALLED, ...)` then `FindPreinstallation` (`components/component_updater/component_installer.cc:518-520`).
 - `FindPreinstallation` reads `manifest.json` directly in `<root>/Subresource Filter/Unindexed Rules/` with no version subfolder (`component_installer.cc:300-340`).
@@ -225,9 +227,9 @@ A 150-second idle phone-home run on the patched build still passes: no requests,
 
 Still open:
 
-- No block list is shipped. Without a ruleset the patch blocks nothing. EasyList's licence terms are only partly verified (see `licences.md`), so bundling it waits for that.
-- Not tested with a full-size list: load time, ruleset size and memory are unknown.
-- The bundled-ruleset location inside the app was not tried; only the profile location.
+- Block list: shipped in the app since 2026-12-05 (EasyList + EasyPrivacy, refreshed at each build when the download succeeds, otherwise the cached copy is used; see Patch (b)). Without a ruleset the patch still blocks nothing. EasyList's licence terms are only partly verified (see `licences.md`), so whether the app may ship them is still open (issue #20).
+- Full-size list: done 2026-12-05, see Patch (b) (the bundled list is the real EasyList + EasyPrivacy; its indexing took about 13 s in a fresh profile). The unindexed ruleset is 5,512,745 bytes (build of 2026-12-05); memory use was not measured.
+- Bundled-ruleset location inside the app: done 2026-12-05, see Patch (b) (it works, no patch needed).
 - Blocking is network-only. Page elements are not hidden.
 - Private-window behaviour was not checked.
 

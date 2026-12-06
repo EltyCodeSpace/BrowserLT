@@ -25,9 +25,11 @@ at chrome://settings/ltBrowser and:
     Settings (same browser, no restart) makes it false, off again true.
     Settings and the debug page are loaded in one tab of the shown Space, so
     no other Space is shown in between;
-  - ad_block_line: in the fresh profile (no block list) #adBlockLine reads
-    the no-list line of that language ("No block list installed: ads and
-    trackers are not blocked"), and holds no link (no a, no cr-link-row);
+  - ad_block_line: in the fresh profile (the block list bundled in the app)
+    #adBlockLine reads the line of that language ("Ads and trackers are
+    blocked on all sites"), and holds no link (no a, no cr-link-row). The
+    line is read when Settings loads, so the page is reloaded until the
+    browser has indexed the bundled list (at most 60 s);
   - extensions_group: #extensionsUpdateLine reads the line of that language,
     #extensionsSection has no settings-toggle-button, and a click on
     #webstoreLink opens a tab whose address starts with
@@ -52,7 +54,12 @@ at chrome://settings/ltBrowser and:
     addresses"; nl: "Nagemaakte adressen") typed into the Settings search
     box is highlighted inside settings-lt-page-index, and every highlight is
     there.
-Per language a second run (ad_block_line_with_list): a new profile first gets
+Per language a run with the block list switched off (ad_block_line_no_list): a
+fresh profile started with --disable-component-update, which also keeps the
+bundled list out, reads the no-list line ("No block list installed: ads and
+trackers are not blocked"; nl: "Geen blokkeerlijst geïnstalleerd: ..."), with
+no link, still 25 s after the start (the bundled list needs about 12 s).
+Per language another run (ad_block_line_with_list): a new profile first gets
 a one-rule block list (||example.org^) through scripts/install-blocklist.py
 and Chromium's ruleset_converter; once the browser has indexed it, #adBlockLine
 reads "Ads and trackers are blocked on all sites" (nl: "Advertenties en
@@ -431,11 +438,20 @@ def run_language(c, b, lang, site):
     c.check(f"{lang}: memory_saver_moved: settings-memory-page #toggleButton is under "
             "settings-lt-page-index", look.get("memoryToggle") is True, look.get("memoryToggle"))
 
-    # ad_block_line
+    # ad_block_line: the bundled list is indexed some seconds after the start
+    # and the line is read when Settings loads, so reload until it shows.
     ad = look.get("adblock")
-    c.check(f"{lang}: ad_block_line: fresh profile (no block list), #adBlockLine reads "
-            f"{want['adblock']!r}",
-            ad is not None and ad["text"] == want["adblock"], ad)
+    for _ in range(30):
+        if ad is not None and ad["text"] == want["adblock_list"]:
+            break
+        time.sleep(1)
+        b.go(SETTINGS)
+        look = b.poll(LOOK, lambda v: v["index"] and len(v["titles"]) >= 5
+                      and "ids" in v and v.get("rows"), seconds=20)
+        ad = look.get("adblock")
+    c.check(f"{lang}: ad_block_line: fresh profile (bundled block list), #adBlockLine reads "
+            f"{want['adblock_list']!r}",
+            ad is not None and ad["text"] == want["adblock_list"], ad)
     c.check(f"{lang}: ad_block_line: #adBlockLine holds no link",
             ad is not None and ad["links"] == 0, ad)
 
@@ -562,6 +578,24 @@ const page = ltPage();
 const line = page && page.shadowRoot.querySelector('#adBlockLine');
 return line ? line.textContent.trim() : null;
 """
+
+
+def run_no_list(c, lang):
+    """ad_block_line_no_list: a fresh profile with component updates (and with
+    them the bundled block list) switched off."""
+    want = COPY[lang]
+    b = open_settings(lang, ["--disable-component-update"])
+    try:
+        time.sleep(25)  # well past the 12 s the bundled list needs to be indexed
+        b.go(SETTINGS)
+        look = b.poll(LOOK, lambda v: v["index"] and v.get("adblock"), seconds=20)
+        ad = look.get("adblock")
+        c.check(f"{lang}: ad_block_line_no_list: #adBlockLine reads {want['adblock']!r}",
+                ad is not None and ad["text"] == want["adblock"], ad)
+        c.check(f"{lang}: ad_block_line_no_list: #adBlockLine holds no link",
+                ad is not None and ad["links"] == 0, ad)
+    finally:
+        b.quit()
 
 
 def install_list(profile):
@@ -738,6 +772,15 @@ def main(argv):
                 b.quit()
             results[lang] = c.failed == before
             print(f"-- {lang}: {'PASS' if results[lang] else 'FAIL'}")
+
+        for lang in COPY:
+            print(f"-- {lang}, no block list (--disable-component-update, fresh profile)")
+            before = c.failed
+            try:
+                run_no_list(c, lang)
+            except Failed:
+                pass
+            print(f"-- {lang}, no block list: {'PASS' if c.failed == before else 'FAIL'}")
 
         for lang in COPY:
             print(f"-- {lang}, block list installed (fresh profile)")

@@ -20,11 +20,13 @@
 #  - Spaces: a switch for browserlt.spaces.keep_pinned_tabs_awake (patch 0010
 #    observes the pref, so it takes effect at once).
 #  - Privacy: a line with the real state of ad blocking, no link and no
-#    switch (owner: "Show the real state", 2026-12-05). The build ships no
-#    block list (scripts/install-blocklist.py installs one), so it reads "Ads
-#    and trackers are blocked on all sites" only when the subresource filter
-#    has indexed a ruleset, else "No block list installed: ads and trackers
-#    are not blocked". Then the Cyrillic lookalike warning's options (mode
+#    switch (owner: "Show the real state", 2026-12-05). The build bundles
+#    EasyList and EasyPrivacy (scripts/bundle-blocklist.py; since 2026-12-05,
+#    after this patch was first written), so a fresh profile reads "Ads and
+#    trackers are blocked on all sites" once the subresource filter has indexed
+#    the bundled ruleset, else "No block list installed: ads and trackers are
+#    not blocked" (e.g. --disable-component-update, or before the first
+#    indexing). Then the Cyrillic lookalike warning's options (mode
 #    and allowed sites, patch 0016), moved here from Privacy and security so
 #    they are in one place only.
 #  - Extensions: a line that store extensions don't update automatically yet,
@@ -111,10 +113,11 @@
 # chrome://settings/performance; the switch off in a fresh profile and writing
 # the pref both ways; with two Spaces and a pinned tab in the hidden one, the
 # switch changes that tab's auto_discardable on the Spaces debug page at once,
-# both ways, without a restart; the ad-block line in a fresh profile reads the
-# no-list text, and in a profile given a one-rule list by
-# scripts/install-blocklist.py (indexed by the browser) the blocked text, no
-# link; the extensions
+# both ways, without a restart; the ad-block line in a fresh profile read the
+# no-list text when this was tested (the build shipped no list then; with the
+# bundled list it reads the blocked text, tests/adblock/bundled_macos.py), and
+# in a profile given a one-rule list by scripts/install-blocklist.py (indexed
+# by the browser) the blocked text, no link; the extensions
 # line, no switch in that group, the store link opening a tab on
 # https://chromewebstore.google.com/ (network blocked by host resolver rules,
 # only the address read); the ten shortcut rows and the list's aria-label;

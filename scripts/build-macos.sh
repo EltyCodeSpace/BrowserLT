@@ -104,7 +104,7 @@ ICONS
 # 3. Compile, with a guard that stops ninja before memory runs out.
 # Only this build's ninja is watched and stopped, never another one on the
 # machine: it is matched by its full command line.
-NINJA_MATCH="ninja -j $JOBS -C out/Default chrome chromedriver"
+NINJA_MATCH="ninja -j $JOBS -C out/Default chrome chromedriver ruleset_converter"
 command -v memory_pressure >/dev/null || die "memory_pressure not found; refusing to compile without the memory guard"
 
 guard() {
@@ -137,7 +137,7 @@ printf 'BUILD START %s jobs=%s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$JOBS" >> "$LO
 guard_pid=$!
 trap 'kill "$guard_pid" 2>/dev/null || true' EXIT
 set +e
-(cd "$SRC" && caffeinate -i -s nice -n 10 ninja -j "$JOBS" -C out/Default chrome chromedriver) >> "$LOG" 2>&1
+(cd "$SRC" && caffeinate -i -s nice -n 10 ninja -j "$JOBS" -C out/Default chrome chromedriver ruleset_converter) >> "$LOG" 2>&1
 rc=$?
 set -e
 kill "$guard_pid" 2>/dev/null || true
@@ -166,6 +166,12 @@ sign_app() {
   fi
   codesign --verify --deep --strict "$1" || die "signature of $1 does not verify"
 }
+
+# Ship the block list: EasyList and EasyPrivacy converted into the framework's
+# preinstalled-component folder, before signing so the files are part of the
+# signature. The lists are cached under build/, so an offline build reuses them.
+say "bundling the block list"
+python3 "$ROOT/scripts/bundle-blocklist.py" --app "$app" --converter "$SRC/out/Default/ruleset_converter" --cache "$ROOT/build/blocklist-cache" || die "could not bundle the block list"
 sign_app "$app"
 
 # Two copies: build/<Product>.app for the person using it, and

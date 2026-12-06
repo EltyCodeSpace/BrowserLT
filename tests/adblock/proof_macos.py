@@ -106,7 +106,10 @@ def main(argv):
     server = None
     try:
         # 1. The ruleset, inside the fresh profile (unless one was given).
-        rules = profile / "Subresource Filter" / "Unindexed Rules" / "9.99.0"
+        # Higher than the list bundled in the app (9.<yyyymmdd>.<hhmm>), which
+        # would otherwise win and block the control image too (EasyPrivacy has
+        # a generic /x.gif? rule).
+        rules = profile / "Subresource Filter" / "Unindexed Rules" / "9.99999999.0"
         if given_profile is None:
             rules.mkdir(parents=True)
             (work / "list.txt").write_text(
@@ -118,7 +121,7 @@ def main(argv):
             (rules / "LICENSE").write_text("")
             (rules / "manifest.json").write_text(json.dumps({
                 "manifest_version": 2, "name": "Subresource Filter Rules",
-                "version": "9.99.0", "ruleset_format": 1}))
+                "version": "9.99999999.0", "ruleset_format": 1}))
 
         # The browser indexes the highest version folder, and names the indexed
         # copy by the version as it reads it (no leading zeros).

@@ -16,6 +16,10 @@ the browser's subresource filter component looks for it:
 <profile> is the browser's --user-data-dir. The browser picks the highest
 version folder at its next start, indexes it and deletes the older folders.
 
+The app ships its own list (scripts/bundle-blocklist.py, run by the build). A
+manual install wins only until the next build's newer bundled version: then the
+browser indexes that one and deletes the older profile folder.
+
 Version: 9.<yyyymmdd>.<hhmm> (local time). If that is not higher than a
 version already installed in the profile or recorded in its Local State (two
 installs in the same minute), the last part of the highest one is raised by
@@ -107,43 +111,54 @@ def licence_text(lists):
     return "\n".join(out)
 
 
-def install(profile, converter, list_paths, now=None):
-    lists = [(p, read_list(p)) for p in list_paths]
+def check_inputs(converter, lists):
     if not any(line.strip() and not line.lstrip().startswith(("!", "["))
                for _, text in lists for line in text.splitlines()):
         raise BadInput("no rules in the given lists")
     if not converter.is_file():
         raise BadInput(f"{converter}: ruleset_converter not found")
 
+
+def write_ruleset(dest, converter, lists, version):
+    """Write Filtering Rules, LICENSE and manifest.json into the existing dir
+    dest from lists, a list of (path, text). Returns the size of Filtering Rules.
+    Shared with bundle-blocklist.py."""
+    check_inputs(converter, lists)
+    # The converter splits --input_files on commas; use safe names.
+    with tempfile.TemporaryDirectory(prefix="browserlt-convert-") as scratch:
+        inputs = []
+        for i, (_, text) in enumerate(lists):
+            inputs.append(pathlib.Path(scratch) / f"input-{i}.txt")
+            inputs[-1].write_text(text)
+        out = dest / "Filtering Rules"
+        result = subprocess.run(
+            [str(converter), "--input_format=filter-list", "--output_format=unindexed-ruleset",
+             "--input_files=" + ",".join(map(str, inputs)), f"--output_file={out}"],
+            capture_output=True, text=True, errors="replace")
+    if result.returncode != 0:
+        last = (result.stderr.strip().splitlines() or ["no message"])[-1]
+        raise BadInput(f"ruleset_converter failed (exit {result.returncode}): {last}")
+    size = out.stat().st_size if out.exists() else 0
+    if size == 0:
+        raise BadInput("no rules the converter could use in the given lists")
+    (dest / "LICENSE").write_text(licence_text(lists))
+    (dest / "manifest.json").write_text(json.dumps({
+        "manifest_version": 2, "name": "Subresource Filter Rules",
+        "version": version, "ruleset_format": 1}))
+    return size
+
+
+def install(profile, converter, list_paths, now=None):
+    lists = [(p, read_list(p)) for p in list_paths]
+    check_inputs(converter, lists)
+
     rules = profile / RULES_DIR
     rules.mkdir(parents=True, exist_ok=True)
     # A name that is not a version, so the browser ignores it if left behind.
     staging = pathlib.Path(tempfile.mkdtemp(prefix=".install-", dir=rules))
     try:
-        # The converter splits --input_files on commas; use safe names.
-        inputs = []
-        for i, (_, text) in enumerate(lists):
-            inputs.append(staging / f"input-{i}.txt")
-            inputs[-1].write_text(text)
-        out = staging / "Filtering Rules"
-        result = subprocess.run(
-            [str(converter), "--input_format=filter-list", "--output_format=unindexed-ruleset",
-             "--input_files=" + ",".join(map(str, inputs)), f"--output_file={out}"],
-            capture_output=True, text=True, errors="replace")
-        for p in inputs:
-            p.unlink()
-        if result.returncode != 0:
-            last = (result.stderr.strip().splitlines() or ["no message"])[-1]
-            raise BadInput(f"ruleset_converter failed (exit {result.returncode}): {last}")
-        size = out.stat().st_size if out.exists() else 0
-        if size == 0:
-            raise BadInput("no rules the converter could use in the given lists")
-
         version = next_version(profile, now or datetime.datetime.now())
-        (staging / "LICENSE").write_text(licence_text(lists))
-        (staging / "manifest.json").write_text(json.dumps({
-            "manifest_version": 2, "name": "Subresource Filter Rules",
-            "version": version, "ruleset_format": 1}))
+        size = write_ruleset(staging, converter, lists, version)
         staging.rename(rules / version)
         return version, size
     finally:
