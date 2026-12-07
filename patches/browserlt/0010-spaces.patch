@@ -26,6 +26,14 @@
 #      ?switch=<id>                     SwitchTo() on the page's window
 #      ?newtab=1                        chrome::NewTab(), what Cmd+T runs
 #      ?pin=<n> / ?unpin=<n>            pins or unpins tab n of the window
+#      ?tabmenu=<n>:togglepinned        what the right-click menu of tab n
+#                                       runs for "Pin tab" / "Unpin tab"
+#                                       (TabStripModel::
+#                                       ExecuteContextMenuCommand); reports
+#                                       enabled, will_pin, groups_destroyed,
+#                                       pinned_before and pinned_after. It
+#                                       toggles: not reload-safe, never leave
+#                                       it in a tab's address
 #      ?restore=1                       SessionRestore::RestoreSessionAfterCrash,
 #                                       what the "Restore" button runs
 #      ?command=<id>                    runs one of the commands that move
@@ -75,6 +83,9 @@
 #  - Verified with patch 0013 (see there): 109 checks PASS twice, among them
 #    a Space recoloured before a restart that has its colour, its group's
 #    colour and its pages afterwards, also after a kill.
+# 2026-12-07, pinned tiles Task 1: ?tabmenu=<n>:togglepinned (see above) for
+# the test of pinning through the tab's right-click menu, the path the sidebar
+# uses (tests/spaces/pinned_tiles_macos.py). Verified 2026-12-07, build3: pinned_tiles_macos.py.
 # Hooks in Chromium files:
 #  - chrome/browser/ui/ui_features.cc: kTabGroupsFocusing is
 #    FEATURE_ENABLED_BY_DEFAULT.
@@ -82,6 +93,20 @@
 #    include and browserlt::SpaceServiceFactory::GetInstance() in the list of
 #    profile service factories.
 #  - chrome/browser/profiles/BUILD.gn: one dep.
+#  - chrome/browser/ui/browser_tab_strip_model_delegate.cc
+#    (OnRemovingAllTabsFromGroups) and, for it, one dep in
+#    chrome/browser/ui/BUILD.gn (browser_tab_strip_model_delegate_impl),
+#    2026-12-07 (pinned tiles Task 1): in a window that shows Spaces, when
+#    every group the command would leave without tabs is a Space's own group,
+#    the callback runs at once, without Chromium's "delete this saved tab
+#    group?" dialog. Without it "Pin tab" in the tab's right-click menu on a
+#    Space's only tab pinned nothing until that dialog (about a group whose
+#    header LT hides) was answered; with it the tab is pinned and the Space
+#    keeps a new tab page. The hook skips the dialog for every TabStripModel
+#    command that removes all tabs from Space groups: TogglePinned,
+#    ToggleGrouped, RemoveFromGroup, AddToNewGroup, AddToExistingGroup,
+#    AddToNewSplit, UpdateTabInSplit. Only that function: closing a Space's
+#    last tab (OnGroupsDestruction, the CloseTab path) still asks. Verified 2026-12-07, build3: pinned_tiles_macos.py.
 #  No hook where tabs are created: Chromium already puts a new tab into the
 #  focused group (chrome/browser/ui/navigator/browser_navigator.cc:1014-1017),
 #  and Cmd+T, window.open and links from other apps all come through there.
@@ -2372,7 +2397,7 @@
 +}  // namespace browserlt
 --- /dev/null
 +++ b/chrome/browser/browserlt/spaces/spaces_internals_source.cc
-@@ -0,0 +1,357 @@
+@@ -0,0 +1,393 @@
 +// This Source Code Form is subject to the terms of the Mozilla Public
 +// License, v. 2.0. If a copy of the MPL was not distributed with this
 +// file, You can obtain one at https://mozilla.org/MPL/2.0/.
@@ -2509,6 +2534,42 @@
 +      window->GetTabStripModel()->SetTabPinned(index, pin);
 +    }
 +    action.Set(pin ? "pinned" : "unpinned", valid);
++  } else if (net::GetValueForKeyInQuery(url, "tabmenu", &value)) {
++    // "<n>:togglepinned": what the right-click menu of tab <n> runs for its
++    // "Pin tab" / "Unpin tab" entry (TabStripModel::ExecuteContextMenuCommand,
++    // the path of a person using the sidebar). Unlike ?pin= (SetTabPinned)
++    // that command pins the selected tabs, and first asks, in a browser modal
++    // dialog, when it would leave a saved tab group (a Space's group is one)
++    // without tabs: then the tab is not pinned until the dialog is answered.
++    // It toggles, so it must not stay in a tab's address (it would run again
++    // on a reload). Only this command, as other apps can open this address.
++    // Reports what the command saw: "enabled", "will_pin", "groups_destroyed"
++    // (the groups it would leave without tabs) and the number of pinned tabs
++    // before and after, so a pending dialog shows as no change.
++    int index = -1;
++    std::string name;
++    TabStripModel* const tab_strip =
++        window ? window->GetTabStripModel() : nullptr;
++    const bool valid = tab_strip && SplitIdAndRest(value, &index, &name) &&
++                       name == "togglepinned" &&
++                       tab_strip->ContainsIndex(index);
++    action.Set("tabmenu", valid);
++    if (valid) {
++      const bool enabled = tab_strip->IsContextMenuCommandEnabled(
++          index, TabStripModel::CommandTogglePinned);
++      action.Set("enabled", enabled);
++      action.Set("will_pin", tab_strip->WillContextMenuPin(index));
++      action.Set("groups_destroyed",
++                 static_cast<int>(
++                     tab_strip->GetGroupsDestroyedFromRemovingIndices({index})
++                         .size()));
++      action.Set("pinned_before", tab_strip->IndexOfFirstNonPinnedTab());
++      if (enabled) {
++        tab_strip->ExecuteContextMenuCommand(
++            index, TabStripModel::CommandTogglePinned);
++      }
++      action.Set("pinned_after", tab_strip->IndexOfFirstNonPinnedTab());
++    }
 +  } else if (net::GetValueForKeyInQuery(url, "group", &value)) {
 +    // Puts tab <n> (not pinned; it may be in a group, a Space's too) into a
 +    // new tab group, one the user made: for the checks that a user's group
@@ -2848,3 +2909,53 @@
  
  BASE_FEATURE_PARAM(bool, kTabGroupsFocusFreezing, &kTabGroupsFocusing, true);
  
+--- a/chrome/browser/ui/browser_tab_strip_model_delegate.cc
++++ b/chrome/browser/ui/browser_tab_strip_model_delegate.cc
+@@ -6,6 +6,8 @@
+ 
+ #include <stddef.h>
+ 
++#include <algorithm>
++
+ #include "base/command_line.h"
+ #include "base/feature_list.h"
+ #include "base/functional/bind.h"
+@@ -13,6 +15,8 @@
+ #include "base/functional/callback_helpers.h"
+ #include "base/metrics/user_metrics.h"
+ #include "build/build_config.h"
++#include "chrome/browser/browserlt/spaces/space_service.h"
++#include "chrome/browser/browserlt/spaces/space_service_factory.h"
+ #include "chrome/browser/glic/public/glic_keyed_service.h"
+ #include "chrome/browser/glic/public/service/glic_instance_coordinator.h"
+ #include "chrome/browser/lifetime/browser_shutdown.h"
+@@ -416,6 +420,19 @@
+ void BrowserTabStripModelDelegate::OnRemovingAllTabsFromGroups(
+     const std::vector<tab_groups::TabGroupId>& group_ids,
+     base::OnceCallback<void()> callback) {
++  // BrowserLT: a Space's tab group is a saved tab group whose header the
++  // window hides. Pinning (or ungrouping) the last tab of a Space must not ask
++  // whether to delete a group the person never sees; the Space stays, and gets
++  // a new tab page (chrome/browser/browserlt/spaces).
++  if (browserlt::SpaceService* const spaces =
++          browserlt::SpaceServiceFactory::GetForProfile(browser_->GetProfile());
++      spaces && spaces->ShowsSpaces(browser_) &&
++      std::ranges::all_of(group_ids, [spaces](const auto& group_id) {
++        return spaces->IsSpaceGroup(group_id);
++      })) {
++    std::move(callback).Run();
++    return;
++  }
+   tab_groups::SavedTabGroupUtils::MaybeShowSavedTabGroupDeletionDialog(
+       browser_, tab_groups::GroupDeletionReason::UngroupedLastTab, group_ids,
+       base::IgnoreArgs<
+--- a/chrome/browser/ui/BUILD.gn
++++ b/chrome/browser/ui/BUILD.gn
+@@ -1844,6 +1844,7 @@
+       "//base",
+       "//build:buildflag_header_h",
+       "//chrome/browser:primitives",
++      "//chrome/browser/browserlt/spaces",
+       "//chrome/browser/glic",
+       "//chrome/browser/lifetime",
+       "//chrome/browser/profiles:profile",

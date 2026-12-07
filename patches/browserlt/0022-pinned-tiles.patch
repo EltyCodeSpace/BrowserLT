@@ -1,0 +1,426 @@
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+#
+# Pinned tabs as tiles in the sidebar, with the Space's name above them (plan
+# 2026-12-07-pinned-tiles, Tasks 2 and 3).
+# In the expanded sidebar the pinned tabs are a grid of three columns of 40 pt
+# tiles; before they were 32 pt high and as many as fit on a row (six in a 240
+# pt sidebar), and one or two pinned tabs were one wide, thin, backgroundless
+# row. Files in the Chromium tree (no new files):
+#  - chrome/browser/ui/views/tabs/common/pinned_tab_container_view.cc,
+#    CalculateVerticalLayout: the number of tiles per row is the number that fit
+#    (as before) but at most kPinnedColumns = 3, no longer also capped by the
+#    number of pinned tabs, so that one or two tabs are one third of the width
+#    each. The width is shared as Chromium did: (area - 2 gaps of 4) / 3, area =
+#    the container's width less kVerticalTabStripHorizontalPadding (12). The
+#    collapsed sidebar is unchanged: one tile per row. While the sidebar
+#    expands the width grows and the tiles with it (fewer than 3 per row only
+#    when less than 3 fit). Rows are 4 pt apart (kTabPadding) as before.
+#    GetMinimumSize (the least height the sidebar gives the pinned area, a row
+#    and a half when collapsed) counts rows of kVerticalTabPinnedHeight instead
+#    of kVerticalTabHeight, so a squeezed pinned area does not cut 2 to 6 pt off
+#    a tile.
+#  - chrome/browser/ui/views/tabs/common/vertical_tab_style_views.cc: an
+#    inactive pinned tab (not one in a split) is filled with the colour Chromium
+#    uses for a hovered inactive vertical tab (the same call of
+#    TabStyle::GetCurrentTabBackgroundColor with hovered = true, full hover
+#    animation; on glass it is the colour that is otherwise only seen on hover),
+#    clipped to the tab's rounded path (the same corner radius as every tab). The
+#    active tile keeps Chromium's active-tab background. A custom theme image
+#    still replaces the fill (has_custom_background wins), as for hover. Hovering
+#    an inactive tile shows no change of colour, as it is already in the hover
+#    colour.
+#  - The height itself (kVerticalTabPinnedHeight 32 -> 40) is in patch 0009
+#    (layout_constants.cc), next to the lines that patch adds there.
+# No change to the drag code: PinnedTabContainerView::GetLinkDropIndexForExpanded
+# walks the children's bounds row by row and the drag layout for the pinned
+# container (DragLayout::kSquash) does not look at columns.
+# Test: tests/spaces/pinned_tiles_macos.py (run 3).
+#
+# Task 3, the Space's name above the tiles:
+#  - New files chrome/browser/browserlt/sidebar/space_title_view.{h,cc}:
+#    browserlt::SpaceTitleView, a views::Label in the sidebar target of patch
+#    0013 (which lists the files in its BUILD.gn, and whose Debug() adds the
+#    "title" entry to the debug page). It shows the name of the Space the
+#    window shows, one line, left aligned, elided at the end, in the colour a
+#    tab that is not selected has its text in on the sidebar
+#    (kColorTabForegroundInactiveFrameActive; not switched when the window is
+#    not the active one), the background see-through like a tab's title,
+#    accessible as a heading with that name. It listens to the Spaces service as the
+#    switcher does and brings the name up to date one turn of the message loop
+#    after a change (a rename, a switch, a delete), and it is hidden by the
+#    same rule as the switcher (SpaceService::CanShowSpaces: not in a private
+#    or guest window, nor in a window while another window of the profile shows
+#    Spaces) and while the sidebar is collapsed or collapsing.
+#  - vertical_tab_strip_region_view.{h,cc}: the view is added to the content
+#    area right after top_button_separator_ (margins 8 above and 4 below, 12 left
+#    and right: the tiles start 12 pt from the sidebar's edge as the switcher
+#    does) and AddTabStripView() adds the tab strip after it, not after the
+#    separator; OnCollapseStateChanged() tells it whether the sidebar is
+#    collapsed. The one line that is not here is the #include of the header: it
+#    sits between includes patch 0009 adds, so it is in 0009. The other lines are
+#    not ones 0009 adds or sits next to (its hooks there are the switcher, after
+#    gemini_button_, and the tint), so they are here.
+#  - The debug page: window.ui.title = {text, visible (drawn), bounds in the
+#    window, role, name, above: class and bounds of the view right above it
+#    (the test wants the separator)}, {} in a window without one. Debug page only, from
+#    SpaceTitleView::Describe().
+# Test: tests/spaces/pinned_tiles_macos.py (run 5). Verified 2026-12-07, build3: pinned_tiles_macos.py.
+--- a/chrome/browser/ui/views/tabs/common/pinned_tab_container_view.cc
++++ b/chrome/browser/ui/views/tabs/common/pinned_tab_container_view.cc
+@@ -27,6 +27,9 @@
+ 
+ namespace {
+ constexpr int kTabPadding = 4;
++// BrowserLT: the expanded vertical tab strip shows pinned tabs as a grid of
++// this many columns (Chromium: as many as fit).
++constexpr int kPinnedColumns = 3;
+ }  // namespace
+ 
+ PinnedTabContainerView::PinnedTabContainerView(
+@@ -121,9 +124,12 @@
+       (collapse_state != tabs::VerticalTabStripCollapseState::kExpanded ? 1.5f
+                                                                         : 1.0f),
+       static_cast<float>(num_children));
++  // BrowserLT: a row is a pinned tile (Chromium: kVerticalTabHeight, which is
++  // 6 pt less than a tile now).
+   const int min_height =
+-      base::ClampCeil(GetLayoutConstant(LayoutConstant::kVerticalTabHeight) *
+-                      min_rows) +
++      base::ClampCeil(
++          GetLayoutConstant(LayoutConstant::kVerticalTabPinnedHeight) *
++          min_rows) +
+       (num_children > 1 ? kTabPadding : 0);
+   return gfx::Size(GetLayoutConstant(LayoutConstant::kVerticalTabMinWidth),
+                    min_height);
+@@ -409,12 +415,15 @@
+         GetLayoutConstant(LayoutConstant::kVerticalTabStripHorizontalPadding);
+ 
+     // When we are in collapsed state, only one child should be shown per row.
+-    // During collapse animation and other cases, fit as many as possible.
++    // During collapse animation and other cases, fit as many as possible, but
++    // no more than kPinnedColumns. BrowserLT: the width is shared by that many
++    // columns also when fewer pinned tabs exist (Chromium: `children_on_row`
++    // was also capped by the number of pinned tabs).
+     children_on_row =
+         collapse_state == tabs::VerticalTabStripCollapseState::kCollapsed
+             ? 1
+             : std::min(
+-                  children_on_row,
++                  kPinnedColumns,
+                   static_cast<int>(std::floor((available_width - child_width) /
+                                               (child_width + kTabPadding)) +
+                                    1));
+--- a/chrome/browser/ui/views/tabs/common/vertical_tab_style_views.cc
++++ b/chrome/browser/ui/views/tabs/common/vertical_tab_style_views.cc
+@@ -191,15 +191,26 @@
+     return true;
+   }
+ 
++  // BrowserLT: an inactive pinned tab is a tile with a fill, so that the grid
++  // of pinned tabs can be seen (see GetCurrentTabBackgroundColor).
++  if (delegate_->IsPinned() && !delegate_->IsSplit()) {
++    return true;
++  }
++
+   return delegate_->ShouldPaintTabBackgroundColor();
+ }
+ 
+ SkColor VerticalTabStyleViews::GetCurrentTabBackgroundColor(
+     TabStyle::TabSelectionState selection_state) const {
+   const bool frame_glass = delegate_->IsGlassFrame();
++  // BrowserLT: an inactive pinned tab always has the colour of a hovered
++  // inactive tab, the fill of its tile (see ShouldPaintTabBackgroundColor).
++  const bool pinned_tile =
++      selection_state == TabStyle::TabSelectionState::kInactive &&
++      delegate_->IsPinned() && !delegate_->IsSplit();
+   return tab_style()->GetCurrentTabBackgroundColor(
+-      selection_state, delegate_->IsHoverAnimationActive(),
+-      delegate_->GetHoverAnimationValue(),
++      selection_state, pinned_tile || delegate_->IsHoverAnimationActive(),
++      pinned_tile ? 1.0f : delegate_->GetHoverAnimationValue(),
+       delegate_->GetView()->GetWidget()
+           ? delegate_->GetView()->GetWidget()->ShouldPaintAsActive()
+           : true,
+--- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
++++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
+@@ -178,6 +178,15 @@
+   top_button_separator->SetInactiveColorId(kColorTabDividerFrameInactive);
+   top_button_separator_ = top_button_separator;
+ 
++  // BrowserLT: the shown Space's name, between the separator and the tab
++  // strip (AddTabStripView() adds the tab strip after it), in line with the
++  // pinned tiles.
++  space_title_view_ = content_area_view_->AddChildView(
++      std::make_unique<browserlt::SpaceTitleView>(browser_view->browser()));
++  space_title_view_->SetProperty(
++      views::kMarginsKey, gfx::Insets::TLBR(8, region_horizontal_padding, 4,
++                                            region_horizontal_padding));
++
+   bottom_button_container_ = content_area_view_->AddChildView(
+       std::make_unique<VerticalTabStripBottomContainer>(
+           state_controller_, root_action_item, browser_view->browser(),
+@@ -901,8 +910,9 @@
+ 
+   views::View* const content_parent =
+       content_area_view_ ? content_area_view_.get() : this;
++  // BrowserLT: after the Space's name, which is right below the separator.
+   std::optional<size_t> separator_index =
+-      content_parent->GetIndexOf(top_button_separator_);
++      content_parent->GetIndexOf(space_title_view_);
+   CHECK(separator_index.has_value());
+   content_parent->AddChildViewAt(std::move(view), separator_index.value() + 1);
+ 
+@@ -943,6 +953,7 @@
+   // Apply padding immediately at the start of the animation by including
+   // the collapsing state.
+   bool collapsed = state != tabs::VerticalTabStripCollapseState::kExpanded;
++  space_title_view_->SetCollapsed(collapsed);  // BrowserLT
+ 
+   resize_area_->SetVisible(!collapsed ||
+                            !state_controller_->IsExpandOnHoverEnabled() ||
+--- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h
++++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h
+@@ -40,6 +40,10 @@
+ class VerticalTabStripFocusSwipeController;
+ class ShadowFrameView;
+ 
++namespace browserlt {
++class SpaceTitleView;
++}  // namespace browserlt
++
+ namespace tabs {
+ class VerticalTabStripStateController;
+ }  // namespace tabs
+@@ -228,6 +232,9 @@
+   raw_ptr<views::View> content_area_view_ = nullptr;
+   raw_ptr<VerticalTabStripTopContainer> top_button_container_ = nullptr;
+   raw_ptr<views::Separator> top_button_separator_ = nullptr;
++  // BrowserLT: the Space's name, right below the separator; the tab strip is
++  // added after it.
++  raw_ptr<browserlt::SpaceTitleView> space_title_view_ = nullptr;
+   raw_ptr<VerticalTabStripBottomContainer> bottom_button_container_ = nullptr;
+   raw_ptr<views::View> gemini_button_ = nullptr;
+   raw_ptr<views::ResizeArea> resize_area_ = nullptr;
+--- /dev/null
++++ b/chrome/browser/browserlt/sidebar/space_title_view.h
+@@ -0,0 +1,60 @@
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this
++// file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++#ifndef CHROME_BROWSER_BROWSERLT_SIDEBAR_SPACE_TITLE_VIEW_H_
++#define CHROME_BROWSER_BROWSERLT_SIDEBAR_SPACE_TITLE_VIEW_H_
++
++#include "base/callback_list.h"
++#include "base/memory/raw_ptr.h"
++#include "base/memory/weak_ptr.h"
++#include "base/values.h"
++#include "ui/base/metadata/metadata_header_macros.h"
++#include "ui/views/controls/label.h"
++
++class BrowserWindowInterface;
++
++namespace browserlt {
++
++// The name of the shown Space, one line above the pinned tiles at the top of
++// the sidebar (a heading for screen readers). Hidden in a window that cannot
++// show Spaces (same rule as SpaceSwitcherView) and while the sidebar is
++// collapsed.
++class SpaceTitleView : public views::Label {
++  METADATA_HEADER(SpaceTitleView, views::Label)
++
++ public:
++  explicit SpaceTitleView(BrowserWindowInterface* window);
++  SpaceTitleView(const SpaceTitleView&) = delete;
++  SpaceTitleView& operator=(const SpaceTitleView&) = delete;
++  ~SpaceTitleView() override;
++
++  // The sidebar is collapsed (or on its way there): the name is hidden.
++  void SetCollapsed(bool collapsed);
++
++  // For the debug page (chrome://lt-spaces-internals): the name as the layout
++  // and a screen reader see it in `window`, empty when it has none.
++  static base::DictValue Describe(BrowserWindowInterface* window);
++
++  // views::View:
++  gfx::Size CalculatePreferredSize(
++      const views::SizeBounds& available_size) const override;
++
++ private:
++  // The service reported a change; the name is brought up to date on the next
++  // turn of the message loop (the change may come from a click in the
++  // switcher, which must not be destroyed under it).
++  void OnSpacesChanged();
++  void Refresh();
++
++  const raw_ptr<BrowserWindowInterface> window_;
++  bool collapsed_ = false;
++  bool refresh_pending_ = false;
++
++  base::CallbackListSubscription changed_subscription_;
++  base::WeakPtrFactory<SpaceTitleView> weak_factory_{this};
++};
++
++}  // namespace browserlt
++
++#endif  // CHROME_BROWSER_BROWSERLT_SIDEBAR_SPACE_TITLE_VIEW_H_
+--- /dev/null
++++ b/chrome/browser/browserlt/sidebar/space_title_view.cc
+@@ -0,0 +1,157 @@
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this
++// file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++#include "chrome/browser/browserlt/sidebar/space_title_view.h"
++
++#include <algorithm>
++#include <map>
++#include <optional>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "base/functional/bind.h"
++#include "base/location.h"
++#include "base/no_destructor.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/task/sequenced_task_runner.h"
++#include "chrome/browser/browserlt/spaces/space_service.h"
++#include "chrome/browser/browserlt/spaces/space_service_factory.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/color/chrome_color_id.h"
++#include "ui/accessibility/ax_enum_util.h"
++#include "ui/accessibility/ax_enums.mojom.h"
++#include "ui/base/metadata/metadata_impl_macros.h"
++#include "ui/gfx/geometry/rect.h"
++#include "ui/gfx/geometry/size.h"
++#include "ui/views/accessibility/view_accessibility.h"
++
++namespace browserlt {
++
++namespace {
++
++// The title of each window, for the debug page.
++std::map<BrowserWindowInterface*, SpaceTitleView*>& Titles() {
++  static base::NoDestructor<std::map<BrowserWindowInterface*, SpaceTitleView*>>
++      titles;
++  return *titles;
++}
++
++base::ListValue BoundsInWindow(const views::View* view) {
++  const gfx::Rect bounds = view->ConvertRectToWidget(view->GetLocalBounds());
++  base::ListValue list;
++  list.Append(bounds.x());
++  list.Append(bounds.y());
++  list.Append(bounds.width());
++  list.Append(bounds.height());
++  return list;
++}
++
++SpaceService* GetService(BrowserWindowInterface* window) {
++  return SpaceServiceFactory::GetForProfile(window->GetProfile());
++}
++
++}  // namespace
++
++SpaceTitleView::SpaceTitleView(BrowserWindowInterface* window)
++    : window_(window) {
++  SetHorizontalAlignment(gfx::ALIGN_TO_HEAD);
++  SetElideBehavior(gfx::ELIDE_TAIL);
++  // Like a tab's title (TabTitle), in the colour a tab that is not selected
++  // has its text in on the sidebar.
++  SetEnabledColor(kColorTabForegroundInactiveFrameActive);
++  SetAutoColorReadabilityEnabled(false);
++  SetBackgroundColor(SK_ColorTRANSPARENT);
++  SetSkipSubpixelRenderingOpacityCheck(true);
++  GetViewAccessibility().SetRole(ax::mojom::Role::kHeading);
++
++  if (SpaceService* const service = GetService(window_)) {
++    changed_subscription_ =
++        service->RegisterChangedCallback(base::BindRepeating(
++            &SpaceTitleView::OnSpacesChanged, base::Unretained(this)));
++  }
++  Titles()[window_] = this;
++  Refresh();
++}
++
++SpaceTitleView::~SpaceTitleView() {
++  Titles().erase(window_);
++}
++
++void SpaceTitleView::SetCollapsed(bool collapsed) {
++  collapsed_ = collapsed;
++  Refresh();
++}
++
++gfx::Size SpaceTitleView::CalculatePreferredSize(
++    const views::SizeBounds& available_size) const {
++  // The sidebar's width is not the name's: the layout stretches the view over
++  // the sidebar and a long name is elided.
++  return gfx::Size(0, Label::CalculatePreferredSize(available_size).height());
++}
++
++void SpaceTitleView::OnSpacesChanged() {
++  if (refresh_pending_) {
++    return;
++  }
++  refresh_pending_ = true;
++  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++      FROM_HERE,
++      base::BindOnce(&SpaceTitleView::Refresh, weak_factory_.GetWeakPtr()));
++}
++
++void SpaceTitleView::Refresh() {
++  refresh_pending_ = false;
++  SpaceService* const service = GetService(window_);
++  std::u16string name;
++  if (service && service->CanShowSpaces(window_)) {
++    const SpaceId shown = service->GetActiveSpace(window_);
++    const std::vector<Space> spaces = service->GetSpaces();
++    const auto space = std::ranges::find(spaces, shown, &Space::id);
++    if (space != spaces.end()) {
++      name = space->name;
++    }
++  }
++  if (GetText() != name) {
++    SetText(name);
++  }
++  GetViewAccessibility().SetName(name);
++  SetVisible(!name.empty() && !collapsed_);
++}
++
++// static
++base::DictValue SpaceTitleView::Describe(BrowserWindowInterface* window) {
++  base::DictValue answer;
++  const auto it = Titles().find(window);
++  if (it == Titles().end()) {
++    return answer;
++  }
++  const SpaceTitleView* const title = it->second;
++  answer.Set("text", base::UTF16ToUTF8(title->GetText()));
++  answer.Set("visible", title->IsDrawn());
++  answer.Set("bounds", BoundsInWindow(title));
++  answer.Set(
++      "role",
++      std::string(ui::ToString(title->GetViewAccessibility().GetCachedRole())));
++  answer.Set("name",
++             base::UTF16ToUTF8(title->GetViewAccessibility().GetCachedName()));
++  // The view right above it in the sidebar, which must be the separator.
++  const views::View* const parent = title->parent();
++  const std::optional<size_t> index =
++      parent ? parent->GetIndexOf(title) : std::nullopt;
++  if (index && *index > 0) {
++    const views::View* const above = parent->children()[*index - 1];
++    base::DictValue above_dict;
++    above_dict.Set("class", std::string(above->GetClassName()));
++    above_dict.Set("bounds", BoundsInWindow(above));
++    answer.Set("above", std::move(above_dict));
++  }
++  return answer;
++}
++
++BEGIN_METADATA(SpaceTitleView)
++END_METADATA
++
++}  // namespace browserlt

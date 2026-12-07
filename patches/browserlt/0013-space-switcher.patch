@@ -116,6 +116,19 @@
 #  BookmarkBarView, TabView), the views in the window, those set visible
 #  themselves, those drawn, and those of them a screen reader or the keyboard
 #  can reach.
+#  2026-12-07 (pinned tiles Task 1): the "TabView" entry also lists every tab
+#  view with its bounds in the window, whether it is drawn and the class of
+#  the pinned or unpinned tab container it sits in ("views"), and the two
+#  containers' own bounds ("containers"), for tests/spaces/pinned_tiles_macos.py.
+#  Debug page only.
+#  2026-12-07 (pinned tiles Task 3): the sidebar target also builds
+#  space_title_view.{h,cc} (patch 0022: the Space's name above the pinned
+#  tiles), so BUILD.gn lists them here (and the colour headers dep they use), and
+#  the debug page's answer under
+#  "window"."ui" has a "title" entry for it (text, drawn, bounds, accessible
+#  role and name, and the class and bounds of the view above it; {} when the
+#  window has no title), added to Debug() in
+#  space_switcher_view.cc. Verified 2026-12-07, build3: pinned_tiles_macos.py.
 #  Verified 2026-12-02 (out/Default build): tests/spaces/spaces_macos.py runs
 #  7 and 8 (in a Spaces window no header or Unfocus button is drawn or
 #  reachable, no saved tab groups bar, tabs reachable; a group the user makes
@@ -238,12 +251,13 @@
 +</grit-part>
 --- /dev/null
 +++ b/chrome/browser/browserlt/sidebar/BUILD.gn
-@@ -0,0 +1,34 @@
+@@ -0,0 +1,38 @@
 +# This Source Code Form is subject to the terms of the Mozilla Public
 +# License, v. 2.0. If a copy of the MPL was not distributed with this
 +# file, You can obtain one at https://mozilla.org/MPL/2.0/.
 +
-+# What BrowserLT adds to the sidebar (vertical tab strip): the Space switcher.
++# What BrowserLT adds to the sidebar (vertical tab strip): the Space switcher
++# and the name of the shown Space above the pinned tabs.
 +# Native views, used by //chrome/browser/ui/views/frame. It must not depend on
 +# that target or on BrowserView; what it needs from the sidebar is handed to
 +# it as callbacks.
@@ -251,6 +265,8 @@
 +  sources = [
 +    "space_switcher_view.cc",
 +    "space_switcher_view.h",
++    "space_title_view.cc",
++    "space_title_view.h",
 +  ]
 +  public_deps = [
 +    "//base",
@@ -267,6 +283,7 @@
 +    "//chrome/browser/browserlt:sidebar_style",
 +    "//chrome/browser/profiles:profile",
 +    "//chrome/browser/ui/browser_window",
++    "//chrome/browser/ui/color:color_headers",
 +    "//ui/accessibility",
 +    "//ui/color",
 +    "//ui/gfx",
@@ -275,7 +292,7 @@
 +}
 --- /dev/null
 +++ b/chrome/browser/browserlt/sidebar/space_switcher_view.cc
-@@ -0,0 +1,676 @@
+@@ -0,0 +1,714 @@
 +// This Source Code Form is subject to the terms of the Mozilla Public
 +// License, v. 2.0. If a copy of the MPL was not distributed with this
 +// file, You can obtain one at https://mozilla.org/MPL/2.0/.
@@ -300,6 +317,7 @@
 +#include "base/task/sequenced_task_runner.h"
 +#include "cc/paint/paint_flags.h"
 +#include "chrome/app/vector_icons/vector_icons.h"
++#include "chrome/browser/browserlt/sidebar/space_title_view.h"
 +#include "chrome/browser/browserlt/sidebar_style.h"
 +#include "chrome/browser/browserlt/spaces/space_service_factory.h"
 +#include "chrome/browser/browserlt/spaces/spaces_internals_source.h"
@@ -389,16 +407,47 @@
 +// by class name anywhere in `root`. Per class: how many there are, how many
 +// are set visible themselves (whatever their parents are), how many are
 +// drawn, and how many of those a screen reader or the keyboard can reach.
++// "TabView" also lists every tab view ("views": its place in the window,
++// whether it is drawn, and "container", the class of the pinned or unpinned
++// tab container it sits in, "" for none) and the two containers' own places
++// ("containers"), for the checks on how pinned tabs are laid out. The list is
++// in no particular order.
 +base::DictValue DescribeChromiumViews(const views::View* root) {
 +  static constexpr const char* kClasses[] = {
 +      "TabGroupHeaderView", "TabGroupUnfocusButton", "SavedTabGroupBar",
 +      "BookmarkBarView", "TabView"};
++  static constexpr const char* kTabContainers[] = {"PinnedTabContainerView",
++                                                   "UnpinnedTabContainerView"};
 +  std::map<std::string, std::array<int, 4>> counts;
++  base::ListValue tab_views;
++  base::DictValue containers;
 +  std::vector<const views::View*> todo = {root};
 +  while (!todo.empty()) {
 +    const views::View* const view = todo.back();
 +    todo.pop_back();
 +    const std::string name(view->GetClassName());
++    if (std::ranges::find(kTabContainers, name) != std::end(kTabContainers)) {
++      base::DictValue container;
++      container.Set("bounds", BoundsInWindow(view));
++      container.Set("drawn", view->IsDrawn());
++      containers.Set(name, std::move(container));
++    }
++    if (name == "TabView") {
++      base::DictValue tab;
++      tab.Set("bounds", BoundsInWindow(view));
++      tab.Set("drawn", view->IsDrawn());
++      std::string container;
++      for (const views::View* up = view->parent(); up; up = up->parent()) {
++        const std::string up_name(up->GetClassName());
++        if (std::ranges::find(kTabContainers, up_name) !=
++            std::end(kTabContainers)) {
++          container = up_name;
++          break;
++        }
++      }
++      tab.Set("container", container);
++      tab_views.Append(std::move(tab));
++    }
 +    if (std::ranges::find(kClasses, name) != std::end(kClasses)) {
 +      std::array<int, 4>& count = counts[name];
 +      ++count[0];
@@ -424,6 +473,10 @@
 +    dict.Set("visible", count[3]);
 +    dict.Set("drawn", count[1]);
 +    dict.Set("focusable", count[2]);
++    if (std::string(name) == "TabView") {
++      dict.Set("views", std::move(tab_views));
++      dict.Set("containers", std::move(containers));
++    }
 +    answer.Set(name, std::move(dict));
 +  }
 +  return answer;
@@ -874,6 +927,8 @@
 +    if (switcher) {
 +      answer.Merge(switcher->Describe());
 +    }
++    // The Space's name above the pinned tiles ({} when the window has none).
++    answer.Set("title", SpaceTitleView::Describe(window));
 +    return answer;
 +  }
 +  bool ok = false;

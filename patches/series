@@ -24,3 +24,4 @@ browserlt/0018-webstore-install.patch
 browserlt/0019-import-from-dia.patch
 browserlt/0020-picker-logo-and-store-link.patch
 browserlt/0021-lt-settings-section.patch
+browserlt/0022-pinned-tiles.patch
