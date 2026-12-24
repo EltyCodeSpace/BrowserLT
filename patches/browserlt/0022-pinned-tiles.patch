@@ -13,7 +13,7 @@
 #    each. The width is shared as Chromium did: (area - 2 gaps of 4) / 3, area =
 #    the container's width less kVerticalTabStripHorizontalPadding (12). The
 #    collapsed sidebar is unchanged: one tile per row. While the sidebar
-#    expands the width grows and the tiles with it (fewer than 3 per row only
+#    expands the width grows and the tiles with it (one per row
 #    when less than 3 fit). Rows are 4 pt apart (kTabPadding) as before.
 #    GetMinimumSize (the least height the sidebar gives the pinned area, a row
 #    and a half when collapsed) counts rows of kVerticalTabPinnedHeight instead
@@ -92,24 +92,36 @@
        (num_children > 1 ? kTabPadding : 0);
    return gfx::Size(GetLayoutConstant(LayoutConstant::kVerticalTabMinWidth),
                     min_height);
-@@ -409,12 +415,15 @@
+@@ -409,15 +415,21 @@
          GetLayoutConstant(LayoutConstant::kVerticalTabStripHorizontalPadding);
  
      // When we are in collapsed state, only one child should be shown per row.
 -    // During collapse animation and other cases, fit as many as possible.
+-    children_on_row =
+-        collapse_state == tabs::VerticalTabStripCollapseState::kCollapsed
 +    // During collapse animation and other cases, fit as many as possible, but
 +    // no more than kPinnedColumns. BrowserLT: the width is shared by that many
 +    // columns also when fewer pinned tabs exist (Chromium: `children_on_row`
 +    // was also capped by the number of pinned tabs).
-     children_on_row =
-         collapse_state == tabs::VerticalTabStripCollapseState::kCollapsed
++    // BrowserLT: one column when fewer than kPinnedColumns fit (a narrow
++    // sidebar), so tiles never wrap two and one.
++    const int fitting_children =
++        static_cast<int>(std::floor((available_width - child_width) /
++                                    (child_width + kTabPadding)) +
++                         1);
++    children_on_row =
++        collapse_state == tabs::VerticalTabStripCollapseState::kCollapsed ||
++                fitting_children < kPinnedColumns
              ? 1
-             : std::min(
+-            : std::min(
 -                  children_on_row,
-+                  kPinnedColumns,
-                   static_cast<int>(std::floor((available_width - child_width) /
-                                               (child_width + kTabPadding)) +
-                                    1));
+-                  static_cast<int>(std::floor((available_width - child_width) /
+-                                              (child_width + kTabPadding)) +
+-                                   1));
++            : kPinnedColumns;
+ 
+     // Allocate extra space to the tabs.
+     available_width -=
 --- a/chrome/browser/ui/views/tabs/common/vertical_tab_style_views.cc
 +++ b/chrome/browser/ui/views/tabs/common/vertical_tab_style_views.cc
 @@ -191,15 +191,26 @@

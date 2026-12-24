@@ -30,6 +30,7 @@
 # from the browser log): without this patch 1 at startup (exit 1); with it 0 (exit 0);
 # with the pref seeded true 1 (exit 0); the manual call started 1 in both builds.
 # Update requests on the network: 0 in every run (the ungoogled cuts above).
+# Honest "Update" toast: the button of chrome://extensions still reloads unpacked extensions, but its toast said "Extensions updated" while this build fetches no updates. toolbarUpdateDone (extensions_ui.cc) now maps to the new IDS_EXTENSIONS_LT_TOOLBAR_UPDATE_DONE (extensions_strings.grdp, "Unpacked extensions reloaded. LT Browser can't update store extensions."; Dutch in generated_resources_nl.xtb); tests/extensions/update_toast_macos.py.
 # Lookalike warning (patch 0016): browserlt_prefs.cc also registers the warning's prefs (lookalike::RegisterProfilePrefs) and :browserlt depends on //chrome/browser/browserlt/lookalike:lookalike_prefs; those lines are in this patch's files, so they are here. chrome/browser/extensions:extensions also depends on lookalike_prefs (settings_private allowlists the two prefs), next to this patch's //chrome/browser/browserlt line, so it is here.
 --- /dev/null
 +++ b/chrome/browser/browserlt/BUILD.gn
@@ -118,6 +119,28 @@
 +}  // namespace browserlt
 +
 +#endif  // CHROME_BROWSER_BROWSERLT_BROWSERLT_PREFS_H_
+--- a/chrome/app/extensions_strings.grdp
++++ b/chrome/app/extensions_strings.grdp
+@@ -577,6 +577,9 @@
+   <message name="IDS_EXTENSIONS_TOOLBAR_UPDATE_DONE" desc="Text displayed in a toast popup message when extensions have been updated.">
+     Extensions updated
+   </message>
++  <message name="IDS_EXTENSIONS_LT_TOOLBAR_UPDATE_DONE" desc="BrowserLT: text displayed in a toast popup message after the Update button of the extensions page ran. This build never fetches extension updates, so the toast says what the button did (it reloaded the unpacked extensions) and what it did not do.">
++    Unpacked extensions reloaded. LT Browser can't update store extensions.
++  </message>
+   <message name="IDS_EXTENSIONS_TOOLBAR_UPDATING_TOAST" desc="Text displayed in a toast popup message while extensions are updating.">
+     Updating...
+   </message>
+--- a/chrome/app/resources/generated_resources_nl.xtb
++++ b/chrome/app/resources/generated_resources_nl.xtb
+@@ -4667,6 +4667,7 @@
+ <translation id="4532183705767666195">{COUNT,plural, =1{1 toegangssleutel}other{{COUNT} toegangssleutels}}</translation>
+ <translation id="4532625150642446981">'<ph name="USB_DEVICE_NAME" />' is in gebruik. Als je het apparaat opnieuw toewijst terwijl het in gebruik is, kan dit tot fouten leiden. Weet je zeker dat je wilt doorgaan?</translation>
+ <translation id="4532646538815530781">Deze site gebruikt bewegingssensoren.</translation>
++<translation id="4532807377375608233">Uitgepakte extensies opnieuw geladen. LT Browser kan extensies uit de store niet bijwerken.</translation>
+ <translation id="4533985347672295764">CPU-tijd</translation>
+ <translation id="4534661889221639075">Probeer het opnieuw.</translation>
+ <translation id="4535127706710932914">Standaardprofiel</translation>
 --- a/chrome/browser/extensions/BUILD.gn
 +++ b/chrome/browser/extensions/BUILD.gn
 @@ -509,6 +509,8 @@
@@ -179,3 +202,16 @@
    browsing_data::prefs::RegisterBrowserUserPrefs(registry);
    capture_policy::RegisterProfilePrefs(registry);
    certificate_transparency::prefs::RegisterPrefs(registry);
+--- a/chrome/browser/ui/webui/extensions/extensions_ui.cc
++++ b/chrome/browser/ui/webui/extensions/extensions_ui.cc
+@@ -397,7 +397,9 @@
+       {"toolbarPack", IDS_EXTENSIONS_TOOLBAR_PACK},
+       {"toolbarUpdateNow", IDS_EXTENSIONS_TOOLBAR_UPDATE_NOW},
+       {"toolbarUpdateNowTooltip", IDS_EXTENSIONS_TOOLBAR_UPDATE_NOW_TOOLTIP},
+-      {"toolbarUpdateDone", IDS_EXTENSIONS_TOOLBAR_UPDATE_DONE},
++      // BrowserLT: no update check reaches the network, so "Update" must not
++      // claim that extensions were updated (patch 0008).
++      {"toolbarUpdateDone", IDS_EXTENSIONS_LT_TOOLBAR_UPDATE_DONE},
+       {"toolbarUpdatingToast", IDS_EXTENSIONS_TOOLBAR_UPDATING_TOAST},
+       {"updateRequiredByPolicy",
+        IDS_EXTENSIONS_DISABLED_UPDATE_REQUIRED_BY_POLICY},

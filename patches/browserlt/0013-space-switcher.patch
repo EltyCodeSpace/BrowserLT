@@ -129,6 +129,9 @@
 #  role and name, and the class and bounds of the view above it; {} when the
 #  window has no title), added to Debug() in
 #  space_switcher_view.cc. Verified 2026-12-07, build3: pinned_tiles_macos.py.
+#  2026-12-07 (drag to pin Task 1): BUILD.gn has a second target, drag_pin
+#  (drag_pin.{h,cc}, patch 0023), not part of "sidebar": the debug page of the
+#  spaces target (patch 0010) uses it and "sidebar" depends on spaces.
 #  Verified 2026-12-02 (out/Default build): tests/spaces/spaces_macos.py runs
 #  7 and 8 (in a Spaces window no header or Unfocus button is drawn or
 #  reachable, no saved tab groups bar, tabs reachable; a group the user makes
@@ -251,7 +254,7 @@
 +</grit-part>
 --- /dev/null
 +++ b/chrome/browser/browserlt/sidebar/BUILD.gn
-@@ -0,0 +1,38 @@
+@@ -0,0 +1,54 @@
 +# This Source Code Form is subject to the terms of the Mozilla Public
 +# License, v. 2.0. If a copy of the MPL was not distributed with this
 +# file, You can obtain one at https://mozilla.org/MPL/2.0/.
@@ -288,6 +291,22 @@
 +    "//ui/color",
 +    "//ui/gfx",
 +    "//ui/gfx/geometry",
++  ]
++}
++
++# The model step of a drag in the sidebar that crosses between the pinned
++# tiles and the tab list (pins or unpins the selected tabs). Its own target,
++# not part of "sidebar": the debug page of //chrome/browser/browserlt/spaces
++# calls it too, and "sidebar" depends on that target.
++source_set("drag_pin") {
++  sources = [
++    "drag_pin.cc",
++    "drag_pin.h",
++  ]
++  deps = [
++    "//base",
++    "//chrome/browser/ui/tabs:tab_strip",
++    "//components/tabs:public",
 +  ]
 +}
 --- /dev/null

@@ -34,6 +34,25 @@
 #                                       pinned_before and pinned_after. It
 #                                       toggles: not reload-safe, never leave
 #                                       it in a tab's address
+#      ?droppin=<n>[,<n>...]:<0|1>:<target>
+#                                       what a drag in the sidebar does when
+#                                       the pointer crosses between the pinned
+#                                       tiles and the tab list (drag to pin,
+#                                       patch 0023): selects only tabs n (the
+#                                       first active), pins (1) or unpins (0)
+#                                       them with
+#                                       browserlt::SetSelectedTabsPinned, then
+#                                       MoveSelectedTabsTo(target, group),
+#                                       group being the shown Space's group
+#                                       when unpinning in a window that shows
+#                                       Spaces, none otherwise. Reports
+#                                       changed, groups_destroyed (before),
+#                                       and for the first tab pinned_after,
+#                                       index_after, group_after_is_space,
+#                                       active_after; indices_after for all.
+#                                       Sets a state, so it runs again on a
+#                                       reload without a change, but never
+#                                       leave it in a tab's address
 #      ?restore=1                       SessionRestore::RestoreSessionAfterCrash,
 #                                       what the "Restore" button runs
 #      ?command=<id>                    runs one of the commands that move
@@ -86,6 +105,13 @@
 # 2026-12-07, pinned tiles Task 1: ?tabmenu=<n>:togglepinned (see above) for
 # the test of pinning through the tab's right-click menu, the path the sidebar
 # uses (tests/spaces/pinned_tiles_macos.py). Verified 2026-12-07, build3: pinned_tiles_macos.py.
+# 2026-12-07, drag to pin Task 1: ?droppin=<n>:<0|1>:<target> (see above) for
+# tests/spaces/drag_pin_macos.py. The spaces target depends on
+# //chrome/browser/browserlt/sidebar:drag_pin (patch 0023; its own target, the
+# sidebar target depends on spaces, so it cannot hold the helper). Verified
+# 2026-12-07, drag-pin build1: drag_pin_macos.py.
+# 2026-12-07, drag to pin Task 2: ?droppin= takes a list of tabs (several
+# selected tabs, as a drag of a multi-selection) and reports indices_after.
 # Hooks in Chromium files:
 #  - chrome/browser/ui/ui_features.cc: kTabGroupsFocusing is
 #    FEATURE_ENABLED_BY_DEFAULT.
@@ -365,7 +391,7 @@
 # stays throughout), storage_macos.py and command_bar_macos.py pass.
 --- /dev/null
 +++ b/chrome/browser/browserlt/spaces/BUILD.gn
-@@ -0,0 +1,74 @@
+@@ -0,0 +1,75 @@
 +# This Source Code Form is subject to the terms of the Mozilla Public
 +# License, v. 2.0. If a copy of the MPL was not distributed with this
 +# file, You can obtain one at https://mozilla.org/MPL/2.0/.
@@ -395,6 +421,7 @@
 +  deps = [
 +    "//chrome/app:command_ids",
 +    "//chrome/browser/browserlt:sidebar_style",
++    "//chrome/browser/browserlt/sidebar:drag_pin",
 +    "//chrome/browser/browserlt/storage",
 +    "//chrome/browser/resource_coordinator",
 +    "//chrome/browser/sessions",
@@ -2397,25 +2424,30 @@
 +}  // namespace browserlt
 --- /dev/null
 +++ b/chrome/browser/browserlt/spaces/spaces_internals_source.cc
-@@ -0,0 +1,393 @@
+@@ -0,0 +1,494 @@
 +// This Source Code Form is subject to the terms of the Mozilla Public
 +// License, v. 2.0. If a copy of the MPL was not distributed with this
 +// file, You can obtain one at https://mozilla.org/MPL/2.0/.
 +
 +#include "chrome/browser/browserlt/spaces/spaces_internals_source.h"
 +
++#include <algorithm>
 +#include <optional>
++#include <string>
 +#include <utility>
++#include <vector>
 +
 +#include "base/feature_list.h"
 +#include "base/json/json_writer.h"
 +#include "base/memory/ref_counted_memory.h"
 +#include "base/no_destructor.h"
 +#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_split.h"
 +#include "base/strings/stringprintf.h"
 +#include "base/strings/utf_string_conversions.h"
 +#include "base/values.h"
 +#include "chrome/app/chrome_command_ids.h"
++#include "chrome/browser/browserlt/sidebar/drag_pin.h"
 +#include "chrome/browser/browserlt/sidebar_style.h"
 +#include "chrome/browser/browserlt/spaces/space_service.h"
 +#include "chrome/browser/browserlt/spaces/space_service_factory.h"
@@ -2569,6 +2601,102 @@
 +            index, TabStripModel::CommandTogglePinned);
 +      }
 +      action.Set("pinned_after", tab_strip->IndexOfFirstNonPinnedTab());
++    }
++  } else if (net::GetValueForKeyInQuery(url, "droppin", &value)) {
++    // "<n>[,<n>...]:<0|1>:<target>": what a drag in the sidebar does when the
++    // pointer crosses between the pinned tiles and the tab list, in the same
++    // two steps: select tabs <n> (the first one active, as a click and then
++    // Cmd-clicks do) and pin (1) or unpin (0) them
++    // (browserlt::SetSelectedTabsPinned), then move them to index <target>
++    // (MoveSelectedTabsTo), into the shown Space's group when unpinning in a
++    // window that shows Spaces, into none otherwise. It sets a state and the
++    // move is to a place, so running it again on a reload changes nothing,
++    // but it still must not stay in a tab's address. Reports "changed" (the
++    // pin step changed a tab), "groups_destroyed" (the groups the tabs'
++    // leaving would have left without tabs, before), for the first tab after:
++    // "pinned_after", "index_after" (-1 when it is gone),
++    // "group_after_is_space" and "active_after", and "indices_after" (every
++    // tab, in the order given; -1 when gone).
++    std::vector<int> indices;
++    int target = -1;
++    int to_pinned = -1;
++    TabStripModel* const tab_strip =
++        window ? window->GetTabStripModel() : nullptr;
++    const std::vector<std::string> parts = base::SplitString(
++        value, ":", base::KEEP_WHITESPACE, base::SPLIT_WANT_ALL);
++    bool valid = tab_strip && parts.size() == 3 &&
++                 base::StringToInt(parts[1], &to_pinned) &&
++                 (to_pinned == 0 || to_pinned == 1) &&
++                 base::StringToInt(parts[2], &target) && target >= 0;
++    if (valid) {
++      for (const std::string& part : base::SplitString(
++               parts[0], ",", base::KEEP_WHITESPACE, base::SPLIT_WANT_ALL)) {
++        int index = -1;
++        valid = valid && base::StringToInt(part, &index) &&
++                tab_strip->ContainsIndex(index) &&
++                !std::ranges::contains(indices, index);
++        indices.push_back(index);
++      }
++      valid = valid && !indices.empty();
++    }
++    action.Set("droppin", valid);
++    if (valid) {
++      std::vector<tabs::TabHandle> handles;
++      for (int index : indices) {
++        handles.push_back(tab_strip->GetTabAtIndex(index)->GetHandle());
++      }
++      action.Set("groups_destroyed",
++                 static_cast<int>(
++                     tab_strip->GetGroupsDestroyedFromRemovingIndices(indices)
++                         .size()));
++      // Only these tabs selected and the first one active, as when the
++      // first is dragged out of that selection (a drag makes the tab it
++      // starts on the active one). SelectTabAt() makes the tab it selects
++      // active (and the anchor), so the first one is made active again.
++      tab_strip->ActivateTabAt(indices[0]);
++      for (size_t i = 1; i < handles.size(); ++i) {
++        tab_strip->SelectTabAt(tab_strip->GetIndexOfTab(handles[i].Get()));
++      }
++      if (handles.size() > 1) {
++        tabs::TabStripModelSelectionState selection =
++            tab_strip->selection_model();
++        selection.SetActiveTab(handles[0].Get());
++        selection.SetAnchorTab(handles[0].Get());
++        tab_strip->SetSelectionFromModel(selection);
++      }
++      action.Set("changed",
++                 browserlt::SetSelectedTabsPinned(*tab_strip, to_pinned == 1));
++      std::optional<tab_groups::TabGroupId> group;
++      if (to_pinned == 0 && service->ShowsSpaces(window)) {
++        const SpaceId active = service->GetActiveSpace(window);
++        for (const Space& space : service->GetSpaces()) {
++          if (space.id == active && !space.group.is_empty() &&
++              tab_strip->SupportsTabGroups() &&
++              tab_strip->group_model()->ContainsTabGroup(space.group)) {
++            group = space.group;
++          }
++        }
++      }
++      tab_strip->MoveSelectedTabsTo(target, group);
++      // The tabs may be gone (an observer closed them).
++      base::ListValue indices_after;
++      for (const tabs::TabHandle& handle : handles) {
++        tabs::TabInterface* const tab = handle.Get();
++        indices_after.Append(tab ? tab_strip->GetIndexOfTab(tab)
++                                 : TabStripModel::kNoTab);
++      }
++      action.Set("indices_after", std::move(indices_after));
++      tabs::TabInterface* const tab = handles[0].Get();
++      const int after =
++          tab ? tab_strip->GetIndexOfTab(tab) : TabStripModel::kNoTab;
++      const bool there = after != TabStripModel::kNoTab;
++      const std::optional<tab_groups::TabGroupId> group_after =
++          there ? tab_strip->GetTabGroupForTab(after) : std::nullopt;
++      action.Set("pinned_after", there && tab_strip->IsTabPinned(after));
++      action.Set("index_after", there ? after : -1);
++      action.Set("group_after_is_space",
++                 group_after && service->IsSpaceGroup(*group_after));
++      action.Set("active_after", tab_strip->GetActiveTab() == tab);
 +    }
 +  } else if (net::GetValueForKeyInQuery(url, "group", &value)) {
 +    // Puts tab <n> (not pinned; it may be in a group, a Space's too) into a

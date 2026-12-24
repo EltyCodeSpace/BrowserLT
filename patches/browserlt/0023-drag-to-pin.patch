@@ -1,0 +1,746 @@
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+#
+# Drag to pin (plan 2026-12-07-drag-to-pin, Task 1): the model step. In the
+# vertical sidebar a drag that enters the pinned tiles pins the dragged tab
+# and a drag that enters the tab list unpins it (Tasks 2 and 3); this patch
+# is the step they call.
+# New files chrome/browser/browserlt/sidebar/drag_pin.{h,cc}:
+# browserlt::SetSelectedTabsPinned(TabStripModel&, bool pinned) pins or
+# unpins every selected tab whose state differs, and returns true when a tab
+# changed. The tabs are followed by handle, not by index (pinning moves a tab):
+# pinned from the first to the last and unpinned from the last to the first,
+# the order TabStripModel::SetTabsPinned (private) uses, so that the tabs keep
+# their order. The selection and the active tab are the same afterwards: moves
+# keep them, and if an observer changed them anyway (when a Space's only tab is
+# pinned the Spaces service puts a new tab page next to it) they are put back
+# for the tabs that are still there, with the focused group as the observers
+# left it. An unpinned tab is in no group here; the drag's
+# MoveSelectedTabsTo(index, group) puts it into one and positions it. When a
+# selected tab is in a split nothing is changed (returns false): the drag
+# leaves splits to Chromium's rule.
+# Calls SetTabPinned directly, not the menu command (CommandTogglePinned), so
+# no "delete saved tab group?" dialog is involved; the tab leaves its group as
+# with the menu (hook of patch 0010 in OnRemovingAllTabsFromGroups only
+# concerns the menu).
+# Its own GN target, //chrome/browser/browserlt/sidebar:drag_pin, listed in
+# the BUILD.gn that patch 0013 adds (a file may only change in the patch that
+# adds it: the build script reverse-checks each patch alone); the debug page
+# (patch 0010) depends on it, and //chrome/browser/browserlt/sidebar depends on
+# //chrome/browser/browserlt/spaces, so the helper cannot sit in that target.
+# Debug page: ?droppin=<n>[,<n>...]:<0|1>:<target>, patch 0010. Test:
+# tests/spaces/drag_pin_macos.py.
+#
+# Task 2: the live drag. In the vertical tab strip a drag of tabs follows the
+# pointer and pins or unpins them on the way.
+#  - TabDragHandler::CanDragAcrossPinnedState() (tab_drag_handler.{h,cc}): the
+#    one rule for both steps below. True for a drag attached to this vertical
+#    tab strip whose tabs are the selection, none in a split, and that does
+#    not move a group (not its header, and not all of its tabs). The default
+#    (and the horizontal tab strip) is false: Chromium's rule unchanged.
+#  - TabDragHandlerImpl::GetFullySelectedGroups(): a Space's group (its
+#    TabGroupView hides the header, TabGroupView::HidesHeaders() of patch
+#    0013) with one tab is not made a group drag when that tab is dragged; it
+#    is dragged as a tab, so a Space's only tab can be pinned by a drag as
+#    with the menu. A Space with more tabs, all dragged, stays a group drag. Pinning it empties the group; the Spaces service then adds a
+#    new tab page to the Space (posted, between two pointer moves): a tab
+#    added during a drag of tabs does not end it (EndDrag(kModelAddedTab)
+#    only ends group drags) and the new tab gets its own view.
+#  - BaseTabStripRegionView::GetTabDragTarget(): when that holds, the pinned
+#    container is the target while the pointer is inside the pinned tabs'
+#    scroll view or above the tab list, from GetPinnedDropAreaTop() down
+#    (VerticalTabStripRegionView: the top of the separator under the top
+#    buttons, so the band with the Space's name counts; there is a place to
+#    drop the first pin when there are none and the pinned area is 0 high),
+#    and the unpinned one (in focus mode: the Space's group) elsewhere in the
+#    draggable bounds. Else, as before, by IsDraggingPinnedTabs(). The pinned
+#    container takes a drag with no children: the pin adds the tab, a null
+#    target puts it at the end.
+#  - TabDragHandlerImpl::HandleDraggedTabsIntoNode(): entering the container
+#    of the other kind, TabDragController::SetDraggedTabsPinned() pins or
+#    unpins the dragged tabs (browserlt::SetSelectedTabsPinned), and the code
+#    that follows moves them in as for any container. A pin change makes a
+#    tab a new view (RootTabCollectionNode::OnChildMoved removes and adds the
+#    node); the controller drops its pointers to the old slot views before
+#    the change (the layout asks IsViewDragging() while it happens) and finds
+#    the new ones after, and the handler gives the new views the layer and
+#    the start offset that StartedDragging() gave the old ones, and opacity 1
+#    (the layout manager added them as not dragged, faded out to fade in). Unpinning the
+#    active tab leaves focus mode (TabStripModel::
+#    MaybeUpdateFocusModeForMovedTab()); the handler enters it again for the
+#    Space's group once the tabs are in it, before the next pointer move sees
+#    every group.
+#  - TabDragData::pinned_at_start (drag_session_data.{h,cc}); Esc
+#    (TabDragController::RevertDrag) first puts the dragged tabs back in that
+#    state, together (RevertPinnedState(), pin first to last, unpin last to
+#    first), then reverts positions and groups as before; back in another
+#    window it inserts the tab with that state. Dropped in another window,
+#    the tab keeps its current state (TabDragData::pinned). RevertTabAt()
+#    and RevertSplitAt() revert into no group when the tab's group is gone (a
+#    Space's only tab pinned during the drag, or dragged to another window);
+#    the Spaces service puts it in its Space.
+#  - The controller target depends on //chrome/browser/browserlt/sidebar:
+#    drag_pin (tabs/dragging/BUILD.gn).
+# Chromium's DragFromPinnedToUnpinnedContainerNotAllowed
+# (tabs/common/tab_drag_interactive_uitest.cc) checks the old rule and fails
+# with this patch; browser tests are not built here.
+# Task 1 verified 2026-12-07 (drag-pin build1: drag_pin_macos.py,
+# pinned_tiles_macos.py, spaces_macos.py). Task 2 not built yet (written
+# 2026-12-07/08); the drag itself can only be checked by hand.
+--- /dev/null
++++ b/chrome/browser/browserlt/sidebar/drag_pin.h
+@@ -0,0 +1,25 @@
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this
++// file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++#ifndef CHROME_BROWSER_BROWSERLT_SIDEBAR_DRAG_PIN_H_
++#define CHROME_BROWSER_BROWSERLT_SIDEBAR_DRAG_PIN_H_
++
++class TabStripModel;
++
++namespace browserlt {
++
++// Pins (`pinned` true) or unpins every selected tab of `model` whose state
++// differs: the model step of a drag in the sidebar that crosses between the
++// pinned tiles and the tab list. The selection is the same afterwards, the
++// active tab too. A tab is not put in a group here (an unpinned tab is in none
++// afterwards): the drag's move into its container does that, and positions the
++// tabs. Tabs that are in a split are not handled (the drag leaves splits to
++// Chromium's rule): when one is selected nothing is changed. Returns true when
++// at least one tab changed; false means nothing changed: every selected tab
++// was in the wanted state already, or a selected tab is in a split (refused).
++bool SetSelectedTabsPinned(TabStripModel& model, bool pinned);
++
++}  // namespace browserlt
++
++#endif  // CHROME_BROWSER_BROWSERLT_SIDEBAR_DRAG_PIN_H_
+--- /dev/null
++++ b/chrome/browser/browserlt/sidebar/drag_pin.cc
+@@ -0,0 +1,98 @@
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this
++// file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++#include "chrome/browser/browserlt/sidebar/drag_pin.h"
++
++#include <algorithm>
++#include <unordered_set>
++#include <vector>
++
++#include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "chrome/browser/ui/tabs/tab_strip_model_selection_state.h"
++#include "components/tabs/public/tab_interface.h"
++
++namespace browserlt {
++
++bool SetSelectedTabsPinned(TabStripModel& model, bool pinned) {
++  // The tabs, not their indices: pinning or unpinning moves a tab.
++  std::vector<tabs::TabHandle> to_change;
++  std::vector<tabs::TabHandle> selected;
++  for (int i = 0; i < model.count(); ++i) {
++    if (!model.IsTabSelected(i)) {
++      continue;
++    }
++    tabs::TabInterface* const tab = model.GetTabAtIndex(i);
++    if (tab->GetSplit().has_value()) {
++      return false;
++    }
++    selected.push_back(tab->GetHandle());
++    if (model.IsTabPinned(i) != pinned) {
++      to_change.push_back(tab->GetHandle());
++    }
++  }
++  if (to_change.empty()) {
++    return false;
++  }
++  tabs::TabInterface* const active = model.GetActiveTab();
++  const tabs::TabHandle active_handle =
++      active ? active->GetHandle() : tabs::TabHandle::Null();
++  tabs::TabInterface* const anchor = model.selection_model().anchor_tab();
++  const tabs::TabHandle anchor_handle =
++      anchor ? anchor->GetHandle() : tabs::TabHandle::Null();
++
++  // Chromium's own order (TabStripModel::SetTabsPinned): a tab that is pinned
++  // goes to the end of the pinned tabs and one that is unpinned to the start
++  // of the others, so the tabs keep their order when pinning goes from the
++  // first to the last, and unpinning from the last to the first.
++  if (!pinned) {
++    std::reverse(to_change.begin(), to_change.end());
++  }
++  bool changed = false;
++  for (const tabs::TabHandle& handle : to_change) {
++    tabs::TabInterface* const tab = handle.Get();
++    if (!tab) {
++      continue;  // Closed by an observer meanwhile.
++    }
++    const int index = model.GetIndexOfTab(tab);
++    if (index != TabStripModel::kNoTab && model.IsTabPinned(index) != pinned) {
++      model.SetTabPinned(index, pinned);
++      changed = true;
++    }
++  }
++
++  // Moves keep the selection, but an observer (the Spaces service puts a new
++  // tab page next to a pinned tab when a Space's only tab is pinned) may have
++  // changed it: put it back, as far as its tabs are still there.
++  std::unordered_set<tabs::TabInterface*> wanted;
++  for (const tabs::TabHandle& handle : selected) {
++    if (tabs::TabInterface* const tab = handle.Get()) {
++      wanted.insert(tab);
++    }
++  }
++  tabs::TabInterface* const wanted_active = active_handle.Get();
++  if (!wanted_active || !wanted.count(wanted_active)) {
++    return changed;
++  }
++  // A copy of the model's own state (it must belong to the model): the focused
++  // group stays as the observers left it.
++  tabs::TabStripModelSelectionState restored = model.selection_model();
++  bool same = restored.active_tab() == wanted_active &&
++              restored.size() == wanted.size();
++  for (tabs::TabInterface* const tab : wanted) {
++    same = same && restored.IsSelected(tab);
++  }
++  if (!same) {
++    // The anchor (where a Shift-click extends from) too, if it is still one
++    // of the selected tabs.
++    tabs::TabInterface* const wanted_anchor = anchor_handle.Get();
++    restored.SetSelectedTabs(
++        wanted, wanted_active,
++        wanted_anchor && wanted.count(wanted_anchor) ? wanted_anchor
++                                                     : wanted_active);
++    model.SetSelectionFromModel(restored);
++  }
++  return changed;
++}
++
++}  // namespace browserlt
+--- a/chrome/browser/ui/views/frame/base_tab_strip_region_view.cc
++++ b/chrome/browser/ui/views/frame/base_tab_strip_region_view.cc
+@@ -37,6 +37,7 @@
+ #include "ui/base/dragdrop/os_exchange_data.h"
+ #include "ui/base/metadata/metadata_impl_macros.h"
+ #include "ui/display/screen.h"
++#include "ui/views/controls/scroll_view.h"
+ #include "ui/views/view_class_properties.h"
+ #include "ui/views/view_utils.h"
+ 
+@@ -409,6 +410,38 @@
+     return nullptr;
+   }
+   gfx::Rect tab_strip_draggable_bounds = GetTabStripDraggableBounds();
++
++  // BrowserLT (patch 0023): in the vertical tab strip a drag of tabs (not of
++  // a group or a split) follows the pointer: over the pinned tabs, or above
++  // the tab list (the band with the Space's name, also when there are no
++  // pinned tabs yet, see GetPinnedDropAreaTop()), it goes to the pinned tabs,
++  // elsewhere to the others, and entering the container of the other kind
++  // pins or unpins the dragged tabs
++  // (TabDragHandlerImpl::HandleDraggedTabsIntoNode()).
++  if (tab_strip_view_ && drag_handler_->CanDragAcrossPinnedState()) {
++    views::ScrollView* const pinned_tabs_scroll_view =
++        tab_strip_view_->pinned_tabs_scroll_view();
++    views::ScrollView* const unpinned_tabs_scroll_view =
++        tab_strip_view_->unpinned_tabs_scroll_view();
++    const bool over_pinned_tabs =
++        pinned_tabs_scroll_view && pinned_tabs_scroll_view->GetVisible() &&
++        pinned_tabs_scroll_view->GetBoundsInScreen().Contains(point_in_screen);
++    const bool above_tab_list =
++        unpinned_tabs_scroll_view &&
++        point_in_screen.x() >= tab_strip_draggable_bounds.x() &&
++        point_in_screen.x() < tab_strip_draggable_bounds.right() &&
++        point_in_screen.y() >= GetPinnedDropAreaTop() &&
++        point_in_screen.y() <
++            unpinned_tabs_scroll_view->GetBoundsInScreen().y();
++    if (over_pinned_tabs || above_tab_list) {
++      return &GetPinnedTabsContainer()->GetTabDragTarget(point_in_screen);
++    }
++    if (!tab_strip_draggable_bounds.Contains(point_in_screen)) {
++      return nullptr;
++    }
++    return &GetUnpinnedTabsContainer()->GetTabDragTarget(point_in_screen);
++  }
++
+   if (!tab_strip_draggable_bounds.Contains(point_in_screen)) {
+     return nullptr;
+   }
+@@ -420,6 +453,10 @@
+     return &GetPinnedTabsContainer()->GetTabDragTarget(point_in_screen);
+   }
+   return &GetUnpinnedTabsContainer()->GetTabDragTarget(point_in_screen);
++}
++
++int BaseTabStripRegionView::GetPinnedDropAreaTop() const {
++  return GetTabStripDraggableBounds().y();
+ }
+ 
+ views::View* BaseTabStripRegionView::SetTabStripView(
+--- a/chrome/browser/ui/views/frame/base_tab_strip_region_view.h
++++ b/chrome/browser/ui/views/frame/base_tab_strip_region_view.h
+@@ -109,6 +109,11 @@
+   TabStripOrientation orientation() const { return orientation_; }
+ 
+  protected:
++  // BrowserLT (patch 0023): the top, in screen coordinates, of the area above
++  // the tab list in which a drag that may pin or unpin tabs goes to the
++  // pinned tabs. By default the top of the draggable bounds.
++  virtual int GetPinnedDropAreaTop() const;
++
+   // Adds the tab strip view at the correct location and index in the tab strip
+   // region view hierarchy. Also sets any other required properties, registers
+   // any required listeners, and does any other initialization required when the
+--- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
++++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
+@@ -1010,6 +1010,12 @@
+           LayoutConstant::kVerticalTabStripUncollapsedVerticalPadding) -
+       tab_strip_draggable_bounds.y());
+   return tab_strip_draggable_bounds;
++}
++
++int VerticalTabStripRegionView::GetPinnedDropAreaTop() const {
++  return top_button_separator_
++             ? top_button_separator_->GetBoundsInScreen().y()
++             : BaseTabStripRegionView::GetPinnedDropAreaTop();
+ }
+ 
+ void VerticalTabStripRegionView::OnExpandOnHoverEnabledChanged(bool enabled) {
+--- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h
++++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h
+@@ -205,6 +205,10 @@
+   // Returns the bounds within which tabs can be dragged in the vertical tab
+   // strip.
+   gfx::Rect GetTabStripDraggableBounds() const override;
++
++  // BrowserLT (patch 0023): the top of the separator under the top buttons,
++  // so that the band with the Space's name above the tab list counts.
++  int GetPinnedDropAreaTop() const override;
+ 
+   void OnExpandOnHoverEnabledChanged(bool enabled);
+   void UpdateExpandOnHoverState(std::optional<bool> hovered = std::nullopt);
+--- a/chrome/browser/ui/views/tabs/common/tab_drag_handler.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_drag_handler.cc
+@@ -5,6 +5,7 @@
+ #include "chrome/browser/ui/views/tabs/common/tab_drag_handler.h"
+ 
+ #include <algorithm>
++#include <map>
+ #include <memory>
+ #include <optional>
+ 
+@@ -19,6 +20,7 @@
+ #include "chrome/browser/ui/views/frame/tab_strip_region_view.h"
+ #include "chrome/browser/ui/views/tabs/common/tab_collection_animating_layout_manager.h"
+ #include "chrome/browser/ui/views/tabs/common/tab_collection_node.h"
++#include "chrome/browser/ui/views/tabs/common/tab_group_view.h"
+ #include "chrome/browser/ui/views/tabs/common/tab_link_drop_handler.h"
+ #include "chrome/browser/ui/views/tabs/common/tab_strip_collection_controller.h"
+ #include "chrome/browser/ui/views/tabs/common/tab_strip_view.h"
+@@ -340,6 +342,15 @@
+     CHECK(group);
+     if (group->tab_count() == dragged_tab_count) {
+       auto* selected_node = GetNodeForTabGroup(group_id);
++      // BrowserLT (patch 0023): a Space's group (its header hidden) with
++      // one tab is not dragged as a group: the tab is dragged as a tab, so a
++      // Space's only tab can be pinned by a drag as from the menu. A Space
++      // with more tabs keeps Chromium's rule.
++      if (const auto* const group_view =
++              views::AsViewClass<TabGroupView>(selected_node->view());
++          dragged_tab_count == 1 && group_view && group_view->HidesHeaders()) {
++        continue;
++      }
+       auto& slot_view = GetOrCreateSlotViewForNode(*selected_node);
+       selected_groups.insert({group_id, &slot_view});
+     }
+@@ -391,6 +402,55 @@
+ void TabDragHandlerImpl::HandleDraggedTabsIntoNode(
+     const TabCollectionNode& node) {
+   CHECK(drag_controller_);
++
++  // BrowserLT (patch 0023): in the vertical tab strip the drag follows the
++  // pointer (BaseTabStripRegionView::GetTabDragTarget()), so the dragged tabs
++  // may enter the container of the other kind: pin them on entering the
++  // pinned tabs and unpin them on entering the others, then let the code
++  // below move them in as for any container.
++  const bool into_pinned = node.type() == TabCollectionNode::Type::PINNED;
++  const std::optional<tab_groups::TabGroupId> focused_group =
++      tab_strip_model_->GetFocusedGroup();
++  bool crossed = false;
++  if (CanDragAcrossPinnedState() &&
++      std::ranges::any_of(
++          drag_controller_->GetSessionData().tab_drag_data_,
++          [into_pinned](const TabDragData& tab_data) {
++            return tab_data.pinned != into_pinned;
++          })) {
++    // A tab whose pinned state changes gets a new view, which needs what
++    // StartedDragging() gave the old one: a layer, and its offset from the
++    // source view at the start of the drag.
++    std::map<const content::WebContents*, gfx::Vector2d> offsets;
++    for (const TabDragData& tab_data :
++         drag_controller_->GetSessionData().tab_drag_data_) {
++      if (tab_data.attached_view) {
++        if (std::optional<gfx::Vector2d> offset =
++                GetOffsetFromSourceAtDragStart(
++                    ViewFromTabSlot(tab_data.attached_view))) {
++          offsets[tab_data.contents] = *offset;
++        }
++      }
++    }
++    crossed = drag_controller_->SetDraggedTabsPinned(into_pinned);
++    for (const TabDragData& tab_data :
++         drag_controller_->GetSessionData().tab_drag_data_) {
++      views::View* const dragged_view = ViewFromTabSlot(tab_data.attached_view);
++      if (!dragged_view || dragged_view->GetProperty(kOffsetAtTabDragStart)) {
++        continue;
++      }
++      dragged_view->SetPaintToLayer();
++      dragged_view->layer()->SetFillsBoundsOpaquely(false);
++      // The layout manager added it as a view that is not dragged (the
++      // controller had no view for it yet) and set it invisible, to fade in.
++      dragged_view->layer()->SetOpacity(1.0f);
++      const auto it = offsets.find(tab_data.contents);
++      dragged_view->SetProperty(
++          kOffsetAtTabDragStart,
++          it != offsets.end() ? it->second : gfx::Vector2d());
++    }
++  }
++
+   const auto& drag_session_data = drag_controller_->GetSessionData();
+ 
+   const TabDragData* source_drag_data =
+@@ -443,6 +503,18 @@
+   target_index = std::clamp(target_index, 0, tab_strip_model_->count() - 1);
+ 
+   tab_strip_model_->MoveSelectedTabsTo(target_index, target_group_id);
++
++  // BrowserLT (patch 0023): unpinning the active tab leaves focus mode
++  // (TabStripModel::MaybeUpdateFocusModeForMovedTab()). Go back to the group
++  // that was in focus now that the tabs are in it, before the next move of
++  // the pointer finds every group shown and drops the tabs into another one.
++  tabs::TabInterface* const active_tab = tab_strip_model_->GetActiveTab();
++  if (crossed && focused_group && !tab_strip_model_->GetFocusedGroup() &&
++      tab_strip_model_->group_model() &&
++      tab_strip_model_->group_model()->ContainsTabGroup(*focused_group) &&
++      active_tab && active_tab->GetGroup() == focused_group) {
++    tab_strip_model_->EnterFocusMode(*focused_group);
++  }
+ }
+ 
+ TabDragContext* TabDragHandlerImpl::GetDragContext() {
+@@ -487,6 +559,31 @@
+     return false;
+   }
+   return !drag_controller_->GetSessionData().dragging_groups.empty();
++}
++
++bool TabDragHandlerImpl::CanDragAcrossPinnedState() const {
++  if (!drag_controller_ || drag_controller_->attached_context() != this ||
++      root_node_->orientation() != TabStripOrientation::kVertical ||
++      IsDraggingGroups() || GetDraggingGroupHeaderId()) {
++    return false;
++  }
++  const auto& drag_data = drag_controller_->GetSessionData().tab_drag_data_;
++  // The pin step works on the selection, which must be the dragged tabs.
++  if (drag_data.empty() ||
++      tab_strip_model_->selection_model().size() != drag_data.size()) {
++    return false;
++  }
++  return std::ranges::all_of(drag_data, [this](const TabDragData& tab_data) {
++    if (tab_data.view_type != TabSlotView::ViewType::kTab ||
++        !tab_data.contents) {
++      return false;
++    }
++    const int index =
++        tab_strip_model_->GetIndexOfWebContents(tab_data.contents);
++    return index != TabStripModel::kNoTab &&
++           tab_strip_model_->IsTabSelected(index) &&
++           !tab_strip_model_->GetTabAtIndex(index)->IsSplit();
++  });
+ }
+ 
+ std::optional<tab_groups::TabGroupId>
+--- a/chrome/browser/ui/views/tabs/common/tab_drag_handler.h
++++ b/chrome/browser/ui/views/tabs/common/tab_drag_handler.h
+@@ -83,6 +83,12 @@
+   // Returns true if there is an ongoing drag where a group is being moved.
+   virtual bool IsDraggingGroups() const = 0;
+ 
++  // BrowserLT (patch 0023): returns true if the ongoing drag, attached here,
++  // may pin or unpin its tabs when it moves between the pinned tabs and the
++  // others: only in the vertical tab strip, and not for a group (its header,
++  // or all of its tabs) or a split.
++  virtual bool CanDragAcrossPinnedState() const { return false; }
++
+   // For tabs, `TabSlotView` doesn't represent the actual tab
+   // view. This method converts `view` to its actual tab view, or nullptr
+   // if this handler doesn't manage it.
+@@ -142,6 +148,7 @@
+   bool IsViewDragging(const views::View& view) const override;
+   bool IsDraggingPinnedTabs() const override;
+   bool IsDraggingGroups() const override;
++  bool CanDragAcrossPinnedState() const override;
+   views::View* ViewFromTabSlot(TabSlotView* view) const override;
+   std::optional<gfx::Vector2d> GetOffsetFromSourceAtDragStart(
+       views::View* view) const override;
+--- a/chrome/browser/ui/views/tabs/dragging/BUILD.gn
++++ b/chrome/browser/ui/views/tabs/dragging/BUILD.gn
+@@ -59,6 +59,7 @@
+   deps = [
+     ":dragging",
+     "//base",
++    "//chrome/browser/browserlt/sidebar:drag_pin",
+     "//chrome/browser/tab_group_sync:factories",
+     "//chrome/browser/ui:browser_commands",
+     "//chrome/browser/ui:browser_element_identifiers",
+--- a/chrome/browser/ui/views/tabs/dragging/drag_session_data.cc
++++ b/chrome/browser/ui/views/tabs/dragging/drag_session_data.cc
+@@ -34,6 +34,7 @@
+     contents = source_context->GetContentsForTab(view);
+     pinned = source_context->GetTabStripModel()->IsTabPinned(
+         source_model_index.value());
++    pinned_at_start = pinned;
+   }
+   std::optional<tab_groups::TabGroupId> tab_group_id = view->group();
+   if (tab_group_id.has_value()) {
+--- a/chrome/browser/ui/views/tabs/dragging/drag_session_data.h
++++ b/chrome/browser/ui/views/tabs/dragging/drag_session_data.h
+@@ -65,6 +65,12 @@
+   // Is the tab pinned?
+   bool pinned = false;
+ 
++  // BrowserLT (patch 0023): was the tab pinned when the drag began? A drag in
++  // the vertical tab strip can pin or unpin the dragged tabs on the way
++  // (TabDragController::SetDraggedTabsPinned()); reverting the drag restores
++  // this.
++  bool pinned_at_start = false;
++
+   // Contains the information for the tab's group at the start of the drag.
+   struct TabGroupData {
+     tab_groups::TabGroupId group_id;
+--- a/chrome/browser/ui/views/tabs/dragging/tab_drag_controller.cc
++++ b/chrome/browser/ui/views/tabs/dragging/tab_drag_controller.cc
+@@ -26,6 +26,7 @@
+ #include "base/scoped_observation.h"
+ #include "base/trace_event/trace_event.h"
+ #include "build/build_config.h"
++#include "chrome/browser/browserlt/sidebar/drag_pin.h"
+ #include "chrome/browser/tab_group_sync/tab_group_sync_service_factory.h"
+ #include "chrome/browser/ui/browser_commands.h"
+ #include "chrome/browser/ui/browser_element_identifiers.h"
+@@ -761,6 +762,43 @@
+ #else
+   return true;
+ #endif
++}
++
++bool TabDragController::SetDraggedTabsPinned(bool pinned) {
++  CHECK(attached_context_);
++  TabStripModel* const model = attached_context_->GetTabStripModel();
++  // Pinning or unpinning a tab destroys its view, and the slot view that
++  // `attached_view` points at goes with it. Views are laid out (and asked
++  // whether they are being dragged) while that happens, so no dragged tab
++  // may point at a view until the change is done.
++  for (TabDragData& tab_drag_datum : drag_data_.tab_drag_data_) {
++    tab_drag_datum.attached_view = nullptr;
++  }
++  bool changed = false;
++  {
++    base::AutoReset<bool> setter(&is_mutating_, true);
++    changed = browserlt::SetSelectedTabsPinned(*model, pinned);
++  }
++  for (TabDragData& tab_drag_datum : drag_data_.tab_drag_data_) {
++    const int index =
++        tab_drag_datum.contents
++            ? model->GetIndexOfWebContents(tab_drag_datum.contents)
++            : TabStripModel::kNoTab;
++    if (index != TabStripModel::kNoTab) {
++      tab_drag_datum.pinned = model->IsTabPinned(index);
++    }
++  }
++  const std::vector<TabSlotView*> views =
++      GetViewsMatchingDraggedContents(attached_context_);
++  // Kept a CHECK: ending the drag here would delete `this` inside its own
++  // Drag() call. Cannot fail: CanDragAcrossPinnedState() checked that every
++  // dragged tab is in the model, the pin change closes none, and each gets
++  // its new view synchronously.
++  CHECK_EQ(views.size(), drag_data_.tab_drag_data_.size());
++  for (size_t i = 0; i < views.size(); ++i) {
++    drag_data_.tab_drag_data_[i].attached_view = views[i];
++  }
++  return changed;
+ }
+ 
+ TabDragController::Liveness TabDragController::Drag(
+@@ -815,7 +853,19 @@
+         model->GetFocusedGroup().has_value() &&
+         drag_data_.group_header_id() == model->GetFocusedGroup();
+ 
+-    if (is_dragging_all_tabs || is_dragging_focused_group_header) {
++    // BrowserLT (patch 0023): in the vertical tab strip, a window's only tab
++    // is dragged as a tab, not as the window, so it can be pinned or moved
++    // like any other. Leaving the strip still detaches it, which moves the
++    // window then.
++    const BrowserView* const browser_view =
++        GetBrowserViewForContext(source_context_);
++    const bool drags_only_tab_in_vertical_strip =
++        is_dragging_all_tabs && !drag_data_.group_header_id() &&
++        drag_data_.dragging_groups.empty() && browser_view &&
++        browser_view->ShouldDrawVerticalTabStrip();
++
++    if ((is_dragging_all_tabs && !drags_only_tab_in_vertical_strip) ||
++        is_dragging_focused_group_header) {
+       if (ShouldDragWindowUsingSystemDnD()) {
+         return StartSystemDnDSessionIfNecessary(attached_context_,
+                                                 point_in_screen);
+@@ -2183,6 +2233,8 @@
+       tab_datum.attached_view->set_detached();
+       tab_datum.attached_view = nullptr;
+     }
++  } else {
++    RevertPinnedState();
+   }
+ 
+   // Revert each tab, split and group. We manually increment `i` because
+@@ -2376,10 +2428,18 @@
+   const TabDragData tab_data = drag_data_.tab_drag_data_[drag_index];
+ 
+   // The tab will be reverted into its original group.
+-  const std::optional<tab_groups::TabGroupId> existing_group =
++  std::optional<tab_groups::TabGroupId> existing_group =
+       tab_data.tab_group_data.has_value()
+           ? std::make_optional(tab_data.tab_group_data->group_id)
+           : std::nullopt;
++  // BrowserLT (patch 0023): pinning a Space's only tab during the drag
++  // empties its group, which then no longer exists. The tab goes back into no
++  // group; the Spaces service puts it in its Space again.
++  if (existing_group && !source_context_->GetTabStripModel()
++                             ->group_model()
++                             ->ContainsTabGroup(*existing_group)) {
++    existing_group.reset();
++  }
+ 
+   const int from_index =
+       attached_context_->GetTabStripModel()->GetIndexOfWebContents(
+@@ -2387,8 +2447,9 @@
+   CHECK_NE(from_index, TabStripModel::kNoTab);
+   int target_index = tab_data.source_model_index.value();
+ 
+-  if (tab_data.tab_group_data.has_value() &&
+-      attached_context_ != source_context_) {
++  // BrowserLT (patch 0023): `existing_group`, not `tab_group_data`: the
++  // group may be gone (see above).
++  if (existing_group && attached_context_ != source_context_) {
+     // If the tab is going back to its original group in a different context,
+     // use the relative index to ensure it lands in a valid position within
+     // the group's current range.
+@@ -2410,7 +2471,8 @@
+             from_index);
+     source_context_->GetTabStripModel()->InsertDetachedTabAt(
+         target_index, std::move(detached_tab),
+-        (tab_data.pinned ? AddTabTypes::ADD_PINNED : 0), existing_group);
++        (tab_data.pinned_at_start ? AddTabTypes::ADD_PINNED : 0),
++        existing_group);
+   } else {
+     // The Tab was moved within the TabDragContext where the drag
+     // was initiated. Move it back to the starting location.
+@@ -2433,6 +2495,53 @@
+   }
+ }
+ 
++void TabDragController::RevertPinnedState() {
++  TabStripModel* const model = source_context_->GetTabStripModel();
++  std::vector<content::WebContents*> to_pin;
++  std::vector<content::WebContents*> to_unpin;
++  for (TabDragData& tab_drag_datum : drag_data_.tab_drag_data_) {
++    if (!tab_drag_datum.contents) {
++      continue;
++    }
++    const int index = model->GetIndexOfWebContents(tab_drag_datum.contents);
++    if (index == TabStripModel::kNoTab ||
++        model->IsTabPinned(index) == tab_drag_datum.pinned_at_start) {
++      continue;
++    }
++    (tab_drag_datum.pinned_at_start ? to_pin : to_unpin)
++        .push_back(tab_drag_datum.contents);
++    // Its view is destroyed below (see SetDraggedTabsPinned()).
++    tab_drag_datum.attached_view = nullptr;
++  }
++  if (to_pin.empty() && to_unpin.empty()) {
++    return;
++  }
++  // A tab that is pinned goes to the end of the pinned tabs and one that is
++  // unpinned to the start of the others: pinning from the first to the last
++  // and unpinning from the last to the first keeps the dragged tabs in order
++  // and together.
++  std::ranges::reverse(to_unpin);
++  for (content::WebContents* contents : to_pin) {
++    const int index = model->GetIndexOfWebContents(contents);
++    if (index != TabStripModel::kNoTab) {
++      model->SetTabPinned(index, true);
++    }
++  }
++  for (content::WebContents* contents : to_unpin) {
++    const int index = model->GetIndexOfWebContents(contents);
++    if (index != TabStripModel::kNoTab) {
++      model->SetTabPinned(index, false);
++    }
++  }
++  for (TabDragData& tab_drag_datum : drag_data_.tab_drag_data_) {
++    if (!tab_drag_datum.attached_view && tab_drag_datum.contents) {
++      tab_drag_datum.attached_view =
++          source_context_->GetTabForContents(tab_drag_datum.contents);
++      tab_drag_datum.pinned = tab_drag_datum.pinned_at_start;
++    }
++  }
++}
++
+ void TabDragController::RevertSplitAt(size_t drag_index) {
+   CHECK_NE(current_state_, DragState::kNotStarted);
+   CHECK(attached_context_);
+@@ -2447,10 +2556,16 @@
+   split_tabs::SplitTabId split_id = tab->GetSplit().value();
+ 
+   // The split will be reverted into its original group.
+-  const std::optional<tab_groups::TabGroupId> existing_group =
++  std::optional<tab_groups::TabGroupId> existing_group =
+       tab_data.tab_group_data.has_value()
+           ? std::make_optional(tab_data.tab_group_data->group_id)
+           : std::nullopt;
++  // BrowserLT (patch 0023): as in RevertTabAt(), no group that is gone.
++  if (existing_group && !source_context_->GetTabStripModel()
++                             ->group_model()
++                             ->ContainsTabGroup(*existing_group)) {
++    existing_group.reset();
++  }
+ 
+   const int from_index =
+       attached_context_->GetTabStripModel()->GetIndexOfWebContents(
+--- a/chrome/browser/ui/views/tabs/dragging/tab_drag_controller.h
++++ b/chrome/browser/ui/views/tabs/dragging/tab_drag_controller.h
+@@ -212,6 +212,14 @@
+ 
+   // Complete the current drag session.
+   void EndDrag(EndDragReason reason);
++
++  // BrowserLT (patch 0023): pins (`pinned` true) or unpins the dragged tabs
++  // in the attached tab strip, for a drag in the vertical tab strip that
++  // crosses between the pinned tabs and the others. The dragged tabs must be
++  // the attached model's selection, as they are while dragging. A tab whose
++  // pinned state changes gets a new view: `attached_view` follows it, and
++  // `pinned` follows the model. Returns true when a tab changed.
++  bool SetDraggedTabsPinned(bool pinned);
+ 
+   // Set a callback to be called when the nested drag loop / system DnD session
+   // finishes.
+@@ -478,6 +486,12 @@
+ 
+   // Reverts the tab at `drag_index` in `drag_data_`.
+   void RevertTabAt(size_t drag_index);
++
++  // BrowserLT (patch 0023): before reverting a drag within its own tab strip,
++  // pins or unpins the dragged tabs that SetDraggedTabsPinned() changed back
++  // to their state at the start, together, so that RevertTabAt() finds them
++  // as it expects: next to each other, among the tabs of their kind.
++  void RevertPinnedState();
+ 
+   // Reverts the split starting at `drag_index_`.
+   void RevertSplitAt(size_t drag_index);

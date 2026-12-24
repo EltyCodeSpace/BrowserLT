@@ -25,3 +25,4 @@ browserlt/0019-import-from-dia.patch
 browserlt/0020-picker-logo-and-store-link.patch
 browserlt/0021-lt-settings-section.patch
 browserlt/0022-pinned-tiles.patch
+browserlt/0023-drag-to-pin.patch
